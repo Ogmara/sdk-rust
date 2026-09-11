@@ -29,6 +29,16 @@ pub enum SdkError {
     #[error("authentication required — configure a WalletSigner")]
     AuthRequired,
 
+    /// Caller-supplied input failed local validation before anything was signed
+    /// or sent.
+    ///
+    /// Raised where the SDK mirrors a node-side constraint so the caller gets a
+    /// useful message instead of an opaque rejection — e.g. a bot descriptor
+    /// over the node's caps (`validate_bot_descriptor`). Distinct from
+    /// [`SdkError::Api`], which means the node rejected something.
+    #[error("invalid input: {0}")]
+    InvalidInput(String),
+
     /// Node unreachable.
     #[error("node unreachable: {0}")]
     NodeUnreachable(String),

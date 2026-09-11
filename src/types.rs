@@ -746,3 +746,344 @@ mod presence_tests {
         assert!(score <= 100, "trust_score must not exceed 100, got {score}");
     }
 }
+
+// --- Bot self-declaration (protocol §3.11) ---
+
+/// Max commands a bot may advertise.
+pub const MAX_BOT_COMMANDS: usize = 32;
+/// Max BYTES of a bot command name.
+pub const MAX_BOT_COMMAND_NAME: usize = 32;
+/// Max BYTES of a bot command description.
+pub const MAX_BOT_COMMAND_DESCRIPTION: usize = 128;
+/// Max BYTES of a command's argument hint.
+pub const MAX_BOT_ARGS_HINT: usize = 64;
+/// Bot handle length bounds, in BYTES (inclusive).
+pub const MIN_BOT_HANDLE: usize = 3;
+/// Max BYTES of a bot handle.
+pub const MAX_BOT_HANDLE: usize = 32;
+
+/// One advertised bot command.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BotCommand {
+    /// Lowercase on the wire (`^[a-z0-9_]+$`), no leading `/`.
+    ///
+    /// Consumers match case-INSENSITIVELY: mobile keyboards autocapitalise the
+    /// first character of an empty composer, so `/C KLV` is what users type.
+    pub name: String,
+    /// Human-readable, full Unicode (CJK, Cyrillic, emoji incl. ZWJ sequences,
+    /// Persian/Indic). Only control and bidirectional codepoints are rejected —
+    /// this is NOT an ASCII allowlist.
+    ///
+    /// **UNTRUSTED** — self-declared by an arbitrary wallet and gossiped
+    /// network-wide. The node blocks invisible and text-reordering codepoints
+    /// but does NOT strip HTML or markdown. Render as plain text.
+    pub description: String,
+    /// e.g. `"<symbol> [days]"`. Same untrusted-text rules as `description`.
+    ///
+    /// Deliberately NOT `skip_serializing_if`. `build_envelope` uses
+    /// `rmp_serde::to_vec` — the POSITIONAL array encoding — where skipping a
+    /// field shrinks the emitted array. That happens to decode today only
+    /// because this field is last and the node declares it `#[serde(default)]`,
+    /// so a shrunk array still fills the tail. Relying on that makes field order
+    /// load-bearing in a way nothing enforces: add a field after this one, or
+    /// reorder, and values silently land on the wrong fields. Always emitting
+    /// the slot costs one byte and removes the invariant entirely.
+    #[serde(default)]
+    pub args_hint: Option<String>,
+}
+
+/// A wallet's self-declared bot identity.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BotDescriptor {
+    /// `false` CLEARS the stored handle and command list.
+    pub is_bot: bool,
+    /// Display convenience for `/cmd@handle`. ASCII-only, NOT unique, NOT
+    /// enforced, NOT identity — the wallet address is identity. **Untrusted.**
+    ///
+    /// `None` means UNCHANGED; there is no way to clear only the handle (the
+    /// node has no clear branch for it). Use `clear_bot_identity()`.
+    #[serde(default)]
+    pub handle: Option<String>,
+    /// `None` leaves the stored list UNCHANGED; `Some(vec![])` clears it. These
+    /// are different requests and must not be collapsed.
+    #[serde(default)]
+    pub commands: Option<Vec<BotCommand>>,
+}
+
+/// One bot in a channel, from `GET /api/v1/channels/{id}/bots`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ChannelBot {
+    pub address: String,
+    #[serde(default)]
+    pub display_name: Option<String>,
+    #[serde(default)]
+    pub avatar_cid: Option<String>,
+    /// The wallet is registered ON-CHAIN (`registered_at > 0`).
+    ///
+    /// **This says nothing about the bot or its commands.** It is not a review,
+    /// an endorsement, or any claim that the commands below do what they say —
+    /// only that someone paid the on-chain registration fee for this wallet.
+    /// Orthogonal to a bot's self-declared status, and the two must never be
+    /// merged into one badge: a bot badge is informational, a verified badge is
+    /// a paid identity signal.
+    #[serde(default)]
+    pub verified: bool,
+    /// **Untrusted** — render as plain text.
+    #[serde(default)]
+    pub bot_handle: Option<String>,
+    #[serde(default)]
+    pub commands: Vec<BotCommand>,
+}
+
+/// `GET /api/v1/channels/{channel_id}/bots`
+#[derive(Debug, Clone, Deserialize)]
+pub struct ChannelBotsResponse {
+    #[serde(default)]
+    pub bots: Vec<ChannelBot>,
+    /// Entries in THIS response — not a channel-wide bot count.
+    #[serde(default)]
+    pub total: usize,
+    /// The node stopped scanning members early; the list may be incomplete.
+    #[serde(default)]
+    pub scan_capped: bool,
+    /// More bots qualified than the node returns in one response.
+    #[serde(default)]
+    pub result_capped: bool,
+}
+
+/// Reject a codepoint that would let descriptor text tamper with how a client
+/// renders the command picker.
+///
+/// Mirrors `l2-node/src/messages/validation.rs::is_forbidden_descriptor_char`.
+/// A control- and bidi-codepoint REJECTION, never an ASCII allowlist —
+/// `U+200C` ZWNJ and `U+200D` ZWJ are deliberately permitted (ZWJ is required
+/// for emoji sequences, ZWNJ for Persian and Indic orthography, and neither can
+/// reorder surrounding text).
+fn is_forbidden_descriptor_char(c: char) -> bool {
+    matches!(c,
+        '\u{0}'..='\u{1F}'
+        | '\u{7F}'
+        | '\u{80}'..='\u{9F}'
+        | '\u{61C}'
+        | '\u{200B}'
+        | '\u{200E}' | '\u{200F}'
+        | '\u{2028}' | '\u{2029}'
+        | '\u{202A}'..='\u{202E}'
+        | '\u{2060}'..='\u{2064}'
+        | '\u{2066}'..='\u{2069}'
+        | '\u{FEFF}'
+        | '\u{FFF9}'..='\u{FFFB}'
+        | '\u{E0000}'..='\u{E007F}'
+    )
+}
+
+/// Validate a descriptor against the node's caps BEFORE signing, so a bot author
+/// gets a useful local error instead of an opaque rejection.
+///
+/// All length caps are **BYTES**, matching the node — a CJK character costs
+/// three, so a 128-character CJK description is 384 bytes and is refused.
+pub fn validate_bot_descriptor(bot: &BotDescriptor) -> Result<(), String> {
+    if let Some(handle) = &bot.handle {
+        if handle.len() < MIN_BOT_HANDLE || handle.len() > MAX_BOT_HANDLE {
+            return Err(format!(
+                "bot handle must be {MIN_BOT_HANDLE}-{MAX_BOT_HANDLE} bytes"
+            ));
+        }
+        if !handle.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            return Err("bot handle must match ^[A-Za-z0-9_]+$ (ASCII only)".into());
+        }
+    }
+    let Some(commands) = &bot.commands else { return Ok(()) };
+    if commands.len() > MAX_BOT_COMMANDS {
+        return Err(format!("too many bot commands (max {MAX_BOT_COMMANDS})"));
+    }
+    for cmd in commands {
+        if cmd.name.is_empty() || cmd.name.len() > MAX_BOT_COMMAND_NAME {
+            return Err(format!(
+                "bot command name must be 1-{MAX_BOT_COMMAND_NAME} bytes"
+            ));
+        }
+        if !cmd
+            .name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+        {
+            return Err(format!(
+                "bot command name \"{}\" must match ^[a-z0-9_]+$ (lowercase, no leading \"/\")",
+                cmd.name
+            ));
+        }
+        if cmd.description.is_empty() || cmd.description.len() > MAX_BOT_COMMAND_DESCRIPTION {
+            return Err(format!(
+                "bot command description must be 1-{MAX_BOT_COMMAND_DESCRIPTION} bytes \
+                 (non-ASCII text costs more than one byte per character)"
+            ));
+        }
+        if cmd.description.chars().any(is_forbidden_descriptor_char) {
+            return Err("bot command description contains a control or bidirectional codepoint".into());
+        }
+        if let Some(hint) = &cmd.args_hint {
+            if hint.len() > MAX_BOT_ARGS_HINT {
+                return Err(format!("bot command args_hint must be at most {MAX_BOT_ARGS_HINT} bytes"));
+            }
+            if hint.chars().any(is_forbidden_descriptor_char) {
+                return Err("bot command args_hint contains a control or bidirectional codepoint".into());
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod bot_descriptor_tests {
+    use super::*;
+
+    fn cmd(description: &str) -> Vec<BotCommand> {
+        vec![BotCommand {
+            name: "c".into(),
+            description: description.into(),
+            args_hint: None,
+        }]
+    }
+
+    fn bot(commands: Vec<BotCommand>) -> BotDescriptor {
+        BotDescriptor { is_bot: true, handle: Some("CoinTrendz".into()), commands: Some(commands) }
+    }
+
+    #[test]
+    fn caps_are_measured_in_bytes_not_characters() {
+        // The sdk-js 0.57.0 bug, not reproduced here: JS `.length` counts UTF-16
+        // units, so 128 CJK characters measured 128 locally and 384 bytes at the
+        // node. Rust `String::len()` is already bytes, which is what the node
+        // uses — this test pins that it stays that way.
+        let cjk_128_chars = "描".repeat(128); // 384 bytes
+        assert_eq!(cjk_128_chars.chars().count(), 128);
+        assert_eq!(cjk_128_chars.len(), 384);
+        assert!(validate_bot_descriptor(&bot(cmd(&cjk_128_chars))).is_err());
+        // 42 CJK chars = 126 bytes, under the 128-byte cap.
+        assert!(validate_bot_descriptor(&bot(cmd(&"描".repeat(42)))).is_ok());
+    }
+
+    #[test]
+    fn rejects_control_and_bidi_codepoints() {
+        for bad in [
+            "a\u{0}b", "a\u{7F}b", "a\u{85}b", "a\u{61C}b", "a\u{200B}b",
+            "a\u{202E}b", "a\u{2060}b", "a\u{2066}b", "a\u{FEFF}b",
+            "a\u{FFF9}b", "a\u{E0041}b",
+        ] {
+            assert!(
+                validate_bot_descriptor(&bot(cmd(bad))).is_err(),
+                "must reject {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn permits_zwj_zwnj_and_full_unicode() {
+        // ZWJ and ZWNJ sit inside the U+200B..U+200F block a naive range sweeps
+        // up. ZWJ is required for emoji sequences, ZWNJ for Persian/Indic.
+        // Rejecting them is a silent functional break for exactly the authors
+        // the "not an ASCII allowlist" rule protects.
+        for ok in [
+            "Run \u{1F469}\u{200D}\u{1F4BB}",
+            "\u{645}\u{6CC}\u{200C}\u{62E}\u{648}\u{627}\u{647}\u{645}",
+            "图表查询",
+            "График по символу",
+        ] {
+            assert!(validate_bot_descriptor(&bot(cmd(ok))).is_ok(), "must accept {ok:?}");
+        }
+    }
+
+    #[test]
+    fn command_names_are_lowercase_only_on_the_wire() {
+        let mut d = bot(cmd("Chart"));
+        d.commands = Some(vec![BotCommand {
+            name: "Dom".into(),
+            description: "d".into(),
+            args_hint: None,
+        }]);
+        assert!(validate_bot_descriptor(&d).is_err());
+    }
+
+    #[test]
+    fn command_count_and_handle_bounds() {
+        assert!(validate_bot_descriptor(&bot(vec![
+            BotCommand { name: "c".into(), description: "d".into(), args_hint: None };
+            MAX_BOT_COMMANDS
+        ]))
+        .is_ok());
+        assert!(validate_bot_descriptor(&bot(vec![
+            BotCommand { name: "c".into(), description: "d".into(), args_hint: None };
+            MAX_BOT_COMMANDS + 1
+        ]))
+        .is_err());
+
+        let mut d = bot(cmd("d"));
+        d.handle = Some("ab".into());
+        assert!(validate_bot_descriptor(&d).is_err(), "below MIN_BOT_HANDLE");
+        d.handle = Some("Соin".into()); // Cyrillic С — ASCII-only by design
+        assert!(validate_bot_descriptor(&d).is_err());
+        d.handle = Some("abc".into());
+        assert!(validate_bot_descriptor(&d).is_ok());
+    }
+
+    #[test]
+    fn commands_none_and_empty_are_different_requests() {
+        let mut d = bot(vec![]);
+        d.commands = None;
+        assert!(validate_bot_descriptor(&d).is_ok(), "None = leave list alone");
+        d.commands = Some(vec![]);
+        assert!(validate_bot_descriptor(&d).is_ok(), "empty = clear the list");
+    }
+
+    #[test]
+    fn none_and_empty_stay_distinguishable_ON_THE_WIRE() {
+        // The validator accepting both proves nothing — what matters is that the
+        // ENCODING keeps them apart, because `None` means "leave the stored list
+        // alone" and `Some(vec![])` means "clear it". Collapsing them would make
+        // clearing a command list impossible, or make every republish wipe one.
+        //
+        // `build_envelope` uses `rmp_serde::to_vec`, the POSITIONAL array form,
+        // so this also pins that no field silently changes the array's shape.
+        let round = |d: &BotDescriptor| -> BotDescriptor {
+            let bytes = rmp_serde::to_vec(d).unwrap();
+            rmp_serde::from_slice(&bytes).unwrap()
+        };
+
+        let mut d = BotDescriptor { is_bot: true, handle: Some("abc".into()), commands: None };
+        assert_eq!(round(&d).commands, None, "None must survive as None");
+
+        d.commands = Some(vec![]);
+        assert_eq!(round(&d).commands, Some(vec![]), "empty must survive as empty");
+
+        d.commands = Some(cmd("Chart"));
+        assert_eq!(round(&d).commands, Some(cmd("Chart")));
+
+        // args_hint must round-trip in BOTH states without shifting positions.
+        d.commands = Some(vec![BotCommand {
+            name: "c".into(),
+            description: "Chart".into(),
+            args_hint: None,
+        }]);
+        assert_eq!(round(&d), d, "args_hint: None must not shrink the array");
+
+        d.commands = Some(vec![BotCommand {
+            name: "c".into(),
+            description: "Chart".into(),
+            args_hint: Some("<symbol>".into()),
+        }]);
+        assert_eq!(round(&d), d, "args_hint: Some must round-trip");
+    }
+
+    #[test]
+    fn a_command_always_encodes_three_positional_slots() {
+        // Guards the invariant directly: under array encoding a skipped field
+        // shrinks the array, which only decodes while the skipped field is last.
+        // Pinning the length means adding a field after `args_hint` fails here
+        // rather than silently corrupting the wire format.
+        let c = BotCommand { name: "c".into(), description: "d".into(), args_hint: None };
+        let bytes = rmp_serde::to_vec(&c).unwrap();
+        // msgpack fixarray header for 3 elements is 0x93.
+        assert_eq!(bytes[0], 0x93, "BotCommand must encode as a 3-element array");
+    }
+}

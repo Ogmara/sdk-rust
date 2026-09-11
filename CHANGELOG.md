@@ -5,6 +5,82 @@ All notable changes to the Ogmara Rust SDK will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.16.0] - 2026-09-11
+
+Requires l2-node 0.127.0 for the bot endpoints.
+
+### Added
+
+- **Bot self-declaration and command parsing** (protocol §3.11, L2 spec §4.1).
+  - `BotDescriptor` / `BotCommand` / `ChannelBot` / `ChannelBotsResponse` types,
+    the node's caps as `MAX_BOT_*` consts, and `validate_bot_descriptor()`.
+  - `client.get_channel_bots(channel_id)` — the data source for a `/`-command
+    picker. Check `scan_capped` and `result_capped`: the node bounds both the
+    member scan and the response.
+  - `client.set_bot_commands(handle, commands)` and
+    `client.clear_bot_identity()`. Caps are validated locally before signing, so
+    a bad descriptor is a `SdkError::InvalidInput` rather than an opaque node
+    rejection.
+  - `commands::parse_command(content, mentions, my_address, my_handle)` — the
+    bot author's half of the contract.
+- **`client.update_profile(...)`** — the SDK had **no profile write path at
+  all** before this. Every field is optional and absent means UNCHANGED, never
+  "clear", so updating a display name cannot wipe a bot's command list.
+- **`client.get_news_post(msg_id)`** — also previously missing, closed in the
+  same pass since this is the SDK a bot itself uses.
+- `SdkError::InvalidInput` for caller input that fails local validation before
+  anything is signed or sent. Distinct from `SdkError::Api`, which means the
+  node rejected something.
+
+### Notes for bot authors
+
+- **Call `set_bot_commands()` unconditionally on every start, and do not track
+  what you last published.** That local state desyncs from what a node actually
+  holds — after a node wipe, on a fresh node, or on a dropped gossip message —
+  and leaves your commands invisible because your bot believes it already
+  advertised them. The node compares content and suppresses its broadcast when
+  nothing changed, so republishing costs nothing.
+- **`parse_command` lowercases the command token only, never the arguments.**
+  `/c KLV` yields `args: ["KLV"]`. Mobile keyboards autocapitalise the first
+  character of an empty composer, so `/C KLV` must resolve to `c` — but
+  lowercasing the whole message turns the ticker into `klv` and sends the bot
+  looking up a different asset.
+- **A handle naming another bot is decisive over `mentions`.** `mentions` is
+  plaintext and set by whoever sent the message, so without that precedence one
+  crafted message could name bot B by handle while listing every bot's address
+  and make all of them reply. This exact bug shipped in `@ogmara/sdk` 0.57.0 and
+  is deliberately not reproduced here.
+- **A bare `/foo` with no handle and no mentions is addressed to EVERY bot in
+  the channel.** Fall through silently on a command you do not implement, or a
+  three-bot channel answers every typo three times.
+- **Per-invoker rate limiting is your job.** A command is an ordinary chat
+  message, indistinguishable from chat on the wire, so a node cannot identify or
+  throttle command traffic. Only your bot knows what a command costs it to
+  answer.
+- **A bot in a private channel can read everything in it.** Private channels are
+  force-encrypted with a symmetric epoch key, so no key opens one message and
+  not the rest.
+
+### Notes
+
+- Descriptor length caps are **bytes**, matching the node — a CJK character
+  costs three. Rust's `String::len()` is already bytes, so this is naturally
+  correct here; the equivalent JS SDK had to be corrected from UTF-16 units.
+- `build_envelope` uses `rmp_serde::to_vec` (positional array encoding), so
+  `ProfileUpdatePayload`'s field order must match the node's struct exactly —
+  `display_name, avatar_cid, bio, bot`. Noted in the code, because reordering
+  silently maps values onto the wrong fields.
+- `ws.rs` has no typed event enum, so the new `bot_commands_changed` event needs
+  no change here; consumers match on the JSON `type` field.
+- `BotCommand.args_hint` deliberately does NOT use `skip_serializing_if`. Under
+  the positional array encoding a skipped field shrinks the emitted array, which
+  decodes only while the skipped field happens to be last — making field order
+  load-bearing with nothing enforcing it. Always emitting the slot costs one byte
+  and removes the invariant. Pinned by a round-trip test here and by a
+  cross-repo decode test in l2-node 0.127.1.
+- `ChannelBot.verified` documents what it actually measures: on-chain
+  registration, not any review or endorsement of the bot or its commands.
+
 ## [0.15.0] - 2026-08-25
 
 Pre-mainnet dependency-security pass. `cargo audit` now reports

@@ -58,6 +58,7 @@
 
 pub mod auth;
 pub mod client;
+pub mod commands;
 pub mod crypto;
 pub mod encryption;
 pub mod error;

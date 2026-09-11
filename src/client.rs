@@ -480,6 +480,28 @@ impl OgmaraClient {
             .await
     }
 
+    /// GET /api/v1/channels/:channel_id/bots — bots in a channel and the
+    /// commands they answer to (l2-node 0.127.0+).
+    ///
+    /// The data source for a `/`-command picker. Same access rule as
+    /// `/members`, so a non-member of a private channel gets a 404. Banned and
+    /// muted bots are filtered out by the node.
+    ///
+    /// Check `scan_capped` and `result_capped` — the node bounds both the member
+    /// scan and the response, and a capped list is not the whole picture.
+    pub async fn get_channel_bots(
+        &self,
+        channel_id: u64,
+    ) -> Result<ChannelBotsResponse, SdkError> {
+        self.get(&format!("/api/v1/channels/{}/bots", channel_id))
+            .await
+    }
+
+    /// GET /api/v1/news/:msg_id — a single news post with its comments.
+    pub async fn get_news_post(&self, msg_id: &str) -> Result<serde_json::Value, SdkError> {
+        self.get(&format!("/api/v1/news/{}", msg_id)).await
+    }
+
     // --- Authenticated endpoints ---
 
     /// POST /api/v1/messages — send a signed chat message.
@@ -555,6 +577,86 @@ impl OgmaraClient {
             attempt.apply(req).body(envelope.clone())
         })
         .await
+    }
+
+    /// PUT /api/v1/profile — update this wallet's profile.
+    ///
+    /// Every field is optional and **absent means UNCHANGED, never "clear"** —
+    /// so updating a display name cannot wipe a bot's command list.
+    ///
+    /// NOTE ON ENCODING: `build_envelope` uses `rmp_serde::to_vec`, which is the
+    /// ARRAY (positional) form, so `ProfileUpdatePayload`'s field order must
+    /// match `l2-node/src/messages/types.rs` EXACTLY — display_name, avatar_cid,
+    /// bio, bot. Reordering silently maps values onto the wrong fields. `bot` is
+    /// last because the node declares it last with `#[serde(default)]`, which is
+    /// what lets a pre-bot node still decode a 3-element payload.
+    pub async fn update_profile(
+        &self,
+        display_name: Option<&str>,
+        avatar_cid: Option<&str>,
+        bio: Option<&str>,
+        bot: Option<&BotDescriptor>,
+    ) -> Result<serde_json::Value, SdkError> {
+        let signer = self.signer.as_ref().ok_or(SdkError::AuthRequired)?;
+        if let Some(b) = bot {
+            validate_bot_descriptor(b).map_err(SdkError::InvalidInput)?;
+        }
+
+        #[derive(serde::Serialize)]
+        struct ProfileUpdatePayload<'a> {
+            display_name: Option<&'a str>,
+            avatar_cid: Option<&'a str>,
+            bio: Option<&'a str>,
+            bot: Option<&'a BotDescriptor>,
+        }
+
+        let envelope = self
+            .build_envelope(
+                signer,
+                0x30,
+                &ProfileUpdatePayload { display_name, avatar_cid, bio, bot },
+            )
+            .await?;
+        self.put_authenticated("/api/v1/profile", &envelope).await
+    }
+
+    /// Declare this wallet a bot and publish the commands it answers to
+    /// (protocol §3.11).
+    ///
+    /// Self-declared and permissionless: no registration, no fee, no allowlist.
+    /// It is a hint for clients and grants no capability.
+    ///
+    /// **Call this unconditionally on every start, and do not track what you
+    /// last published.** That local state desyncs from what a node actually
+    /// holds — after a node wipe, on a fresh node, or on a dropped gossip
+    /// message — and leaves your commands invisible because the bot believes it
+    /// already advertised them. The node compares content and suppresses its
+    /// broadcast when nothing changed, so republishing costs nothing.
+    pub async fn set_bot_commands(
+        &self,
+        handle: Option<&str>,
+        commands: Vec<BotCommand>,
+    ) -> Result<serde_json::Value, SdkError> {
+        let descriptor = BotDescriptor {
+            is_bot: true,
+            handle: handle.map(str::to_string),
+            commands: Some(commands),
+        };
+        self.update_profile(None, None, None, Some(&descriptor)).await
+    }
+
+    /// Un-declare this wallet as a bot, clearing its handle and command list.
+    ///
+    /// This is the explicit clear. Omitting `bot` from a profile update means
+    /// "unchanged", which is why an ordinary display-name edit cannot wipe a
+    /// bot's commands by accident.
+    pub async fn clear_bot_identity(&self) -> Result<serde_json::Value, SdkError> {
+        let descriptor = BotDescriptor {
+            is_bot: false,
+            handle: None,
+            commands: Some(vec![]),
+        };
+        self.update_profile(None, None, None, Some(&descriptor)).await
     }
 
     /// POST /api/v1/news/:msg_id/react — react to a news post.
@@ -791,6 +893,26 @@ impl OgmaraClient {
         body: &[u8],
     ) -> Result<serde_json::Value, SdkError> {
         self.post_authenticated_raw(path, body.to_vec()).await
+    }
+
+    /// Make an authenticated PUT request with an envelope body.
+    async fn put_authenticated(
+        &self,
+        path: &str,
+        body: &[u8],
+    ) -> Result<serde_json::Value, SdkError> {
+        let signer = self.signer.as_ref().ok_or(SdkError::AuthRequired)?;
+        let attempt = self.sign_auth(signer, "PUT", path).await?;
+        let url = format!("{}{}", self.config.node_url, path);
+        let body = body.to_vec();
+        self.send(|| {
+            let req = self
+                .http
+                .put(&url)
+                .header("content-type", "application/octet-stream");
+            attempt.apply(req).body(body.clone())
+        })
+        .await
     }
 
     /// Make an authenticated POST request with raw bytes.
