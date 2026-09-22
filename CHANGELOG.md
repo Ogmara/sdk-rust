@@ -5,6 +5,68 @@ All notable changes to the Ogmara Rust SDK will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.17.0] - 2026-09-22
+
+Requires l2-node 0.131.0 for message buttons.
+
+### Added
+
+- **Message buttons** (protocol §3.3, matches sdk-js 0.61.0). Any wallet can
+  attach a row/grid of interactive buttons to a chat message; pressing one
+  sends an ordinary signed `ChatMessage` — deliberately not a new message
+  type — with `via_button: true` and `reply_to` pointing at the origin
+  message, so it inherits attribution, moderation, and rate limits for free.
+  - `MessageButton { label, command }`, `ButtonRow { buttons }`, and five
+    `MAX_BUTTON_*`/`MAX_BUTTONS_*` caps mirroring
+    `l2-node/src/messages/validation.rs`.
+  - `validate_buttons(&[ButtonRow]) -> Result<(), String>` — client-side cap
+    and charset validation before signing, mirroring `validate_bot_descriptor`.
+  - `client.send_message_with_buttons(channel_id, content, buttons)` attaches
+    a row; `client.send_message()` now delegates to it with an empty row, so
+    there is exactly one `ChatMessage`-building code path, not two.
+  - `client.press_button(channel_id, origin_msg_id, origin_author, command)`
+    — builds and sends the press. Validates `command`/`origin_author`
+    locally before signing. **`command` and a button's `label` are
+    independent, attacker-chosen strings** — any wallet may attach buttons,
+    so a button reading "Show chart" can carry `command: "/ban alice"`, and
+    this method signs it under the calling wallet with no confirmation step.
+    Any interactive caller (a TUI, a bot-management console) MUST surface
+    `command` to the human before invoking this — see the doc comment.
+  - **This SDK previously had NO message-edit capability at all.** Added
+    `client.edit_message(channel_id, target_id, content, buttons)` and the
+    `ChatEdit` payload type (`MessageType::CHAT_EDIT = 0x02`, already
+    reserved but unused) to close that gap, since the button lifecycle
+    mechanism (protocol §3.7) — a bot disabling/replacing/clearing buttons —
+    needs it: `buttons: None` leaves the row unchanged, `Some(vec![])`
+    clears it, `Some(vec![...])` replaces it wholesale.
+  - **Field order on `ChatMessage`/`ChatEdit` is a load-bearing wire
+    contract in this SDK**, not incidental: `build_envelope` serializes with
+    `rmp_serde::to_vec`, the POSITIONAL array form, so both structs place
+    `buttons`/`via_button` exactly where `l2-node/src/messages/types.rs`
+    declares them — after three otherwise-unused `enc_content`/`enc_nonce`/
+    `key_epoch` placeholder fields this SDK doesn't otherwise implement
+    (no channel-encryption support). Verified field-for-field against
+    l2-node's structs, and pinned by two new tests that would fail on a
+    reorder even though the older element-count tests would not.
+
+### Security
+
+- **`rustls` bumped 0.23.37 → 0.23.45** (RUSTSEC-2026-0285, medium severity —
+  TLS 1.3 handshake messages incorrectly accepted across encryption level
+  boundaries). Transitive via `reqwest`/`tokio-tungstenite`; not a direct
+  dependency, so pinned with `cargo update -p rustls --precise 0.23.45`
+  rather than a `Cargo.toml` change. Unrelated to message buttons — caught
+  by this release's mandatory pre-finish `cargo audit` gate, fixed in the
+  same pass rather than deferred. `cargo audit` is clean after the bump
+  (one pre-existing, unrelated `chacha20` "yanked" advisory-database
+  warning remains, not a vulnerability).
+- `press_button` validates `command` (length, control/bidi charset) and
+  `origin_author` (bech32 address shape) locally before signing — previously
+  unvalidated, unlike its `send_message_with_buttons`/`edit_message`
+  siblings.
+- `edit_message` validates `content` (non-empty, ≤4096 bytes) locally before
+  signing, mirroring the node's `validate_chat_edit`.
+
 ## [0.16.0] - 2026-09-11
 
 Requires l2-node 0.127.0 for the bot endpoints.

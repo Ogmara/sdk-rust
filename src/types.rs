@@ -130,6 +130,17 @@ impl Default for ContentRating {
 // --- Chat Message ---
 
 /// Chat message payload for sending.
+///
+/// **Field order is LOAD-BEARING.** `build_envelope` uses `rmp_serde::to_vec`
+/// — the POSITIONAL array encoding, not the named-map form — so these fields
+/// must match `l2-node/src/messages/types.rs::ChatMessagePayload`'s
+/// declaration order EXACTLY: `channel_id, content, content_rating, reply_to,
+/// mentions, attachments, enc_content, enc_nonce, key_epoch, buttons,
+/// via_button`. `enc_content`/`enc_nonce`/`key_epoch` are unused by this SDK
+/// (no encrypted-channel support) but MUST stay present and always `None` —
+/// omitting them would shift `buttons`/`via_button` two and three positions
+/// to the left on the wire, where the node would try to decode a button row
+/// as ciphertext and reject (or worse, silently misparse) the message.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatMessage {
     pub channel_id: u64,
@@ -141,6 +152,65 @@ pub struct ChatMessage {
     pub mentions: Vec<String>,
     #[serde(default)]
     pub attachments: Vec<Attachment>,
+    /// Always `None` — positional placeholder only, see the struct doc.
+    #[serde(default)]
+    pub enc_content: Option<Vec<u8>>,
+    /// Always `None` — positional placeholder only, see the struct doc.
+    #[serde(default)]
+    pub enc_nonce: Option<[u8; 24]>,
+    /// Always `None` — positional placeholder only, see the struct doc.
+    #[serde(default)]
+    pub key_epoch: Option<u64>,
+    /// <= `MAX_BUTTON_ROWS`. Validate with `validate_buttons` before signing.
+    #[serde(default)]
+    pub buttons: Vec<ButtonRow>,
+    /// Set by `OgmaraClient::press_button` — marks this message as a button
+    /// press so compliant clients suppress it from the default chat feed
+    /// (protocol §3.3). Client-rendering hint ONLY, never a security
+    /// boundary; ordinary sends should leave this `false`.
+    #[serde(default)]
+    pub via_button: bool,
+}
+
+/// Chat edit payload — the button lifecycle mechanism (protocol §3.7), and
+/// the only edit capability this SDK exposes today (content + buttons only;
+/// title/tags/attachments overrides are chat-inapplicable or not yet wired).
+///
+/// **Field order is LOAD-BEARING**, same positional-array reasoning as
+/// `ChatMessage` above — must match
+/// `l2-node/src/messages/types.rs::EditPayload` exactly: `target_id,
+/// channel_id, content, edited_at, title, tags, attachments, buttons,
+/// enc_content, enc_nonce, key_epoch`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatEdit {
+    pub target_id: [u8; 32],
+    pub channel_id: Option<u64>,
+    pub content: String,
+    pub edited_at: u64,
+    /// Always `None` from this SDK — news-only field, chat rejects it if set.
+    #[serde(default)]
+    pub title: Option<String>,
+    /// Always `None` from this SDK — news-only field, chat rejects it if set.
+    #[serde(default)]
+    pub tags: Option<Vec<String>>,
+    /// Always `None` — attachment-on-edit is not yet exposed by this SDK.
+    #[serde(default)]
+    pub attachments: Option<Vec<Attachment>>,
+    /// `None` leaves the stored button row UNCHANGED; `Some(vec![])`
+    /// explicitly CLEARS it; `Some(vec![...])` REPLACES it wholesale. This is
+    /// how a bot disables/replaces buttons after use, or swaps in a sub-menu
+    /// in place — there is no protocol-level expiry.
+    #[serde(default)]
+    pub buttons: Option<Vec<ButtonRow>>,
+    /// Always `None` — positional placeholder only, see `ChatMessage`'s doc.
+    #[serde(default)]
+    pub enc_content: Option<Vec<u8>>,
+    /// Always `None` — positional placeholder only.
+    #[serde(default)]
+    pub enc_nonce: Option<[u8; 24]>,
+    /// Always `None` — positional placeholder only.
+    #[serde(default)]
+    pub key_epoch: Option<u64>,
 }
 
 /// Media attachment reference.
@@ -934,6 +1004,126 @@ pub fn validate_bot_descriptor(bot: &BotDescriptor) -> Result<(), String> {
     Ok(())
 }
 
+// --- Message buttons (protocol §3.3, l2-node 0.131+) ---
+//
+// These five caps are re-declared here from
+// `l2-node/src/messages/validation.rs` (`MAX_BUTTON_ROWS`,
+// `MAX_BUTTONS_PER_ROW`, `MAX_BUTTONS_TOTAL`, `MAX_BUTTON_LABEL`,
+// `MAX_BUTTON_COMMAND`) — mirrored, not shared, same as `MAX_BOT_COMMANDS`
+// and friends above. Nothing detects drift between the two copies; if the
+// node's caps ever change, update both sides (and sdk-js's `BUTTON_LIMITS`
+// in `sdk-js/src/types.ts`) or this SDK will locally reject or accept
+// messages the node disagrees with.
+
+/// Max button rows per message.
+pub const MAX_BUTTON_ROWS: usize = 10;
+/// Max buttons within a single row.
+pub const MAX_BUTTONS_PER_ROW: usize = 8;
+/// Max buttons across ALL rows combined, independent of row/column
+/// distribution — the binding constraint for worst-case payload size, not
+/// `MAX_BUTTON_ROWS * MAX_BUTTONS_PER_ROW` (a bot may legitimately ship any
+/// layout inside this bound, e.g. 4 columns × 3 rows).
+pub const MAX_BUTTONS_TOTAL: usize = 40;
+/// Max BYTES of a button's label.
+pub const MAX_BUTTON_LABEL: usize = 24;
+/// Max BYTES of a button's command string.
+pub const MAX_BUTTON_COMMAND: usize = 256;
+// Deliberately a compile-time check, not a runtime assert!() on constants
+// (which trips clippy::assertions_on_constants) — documents that the row and
+// per-row caps genuinely overlap the total cap (10 * 8 = 80 > 40), which is
+// why `validate_buttons` needs the separate cross-row total check at all.
+const _: () = assert!(MAX_BUTTON_ROWS * MAX_BUTTONS_PER_ROW > MAX_BUTTONS_TOTAL);
+/// Max BYTES of plaintext chat content (`l2-node/src/messages/validation.rs::MAX_CHAT_CONTENT`).
+pub const MAX_CHAT_CONTENT: usize = 4096;
+
+/// One interactive button attached to a message.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MessageButton {
+    /// Human-readable, full Unicode (control/bidi codepoints rejected, not an
+    /// ASCII allowlist), capped in BYTES. **Untrusted — render as plain
+    /// text**, same as `BotCommand.description`.
+    pub label: String,
+    /// Sent VERBATIM as the pressed message's `content` — see
+    /// `OgmaraClient::press_button`. Convention, not node-enforced: SHOULD
+    /// start with `/` to be `parseCommand()`-compatible. **Untrusted** — the
+    /// node validates only length and charset, not shell/HTML safety.
+    ///
+    /// **Independent of `label`, and signed under the PRESSER's wallet on
+    /// press with no confirmation.** A button reading "Show chart" can carry
+    /// `command: "/ban alice"` — the presser never sees `command` unless the
+    /// caller displaying buttons chooses to surface it. Any code rendering
+    /// buttons to a human must treat `command` as attacker-controlled
+    /// content, never as something validated to match its `label`.
+    pub command: String,
+}
+
+/// A row of buttons rendered together under a message.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ButtonRow {
+    /// <= `MAX_BUTTONS_PER_ROW`.
+    pub buttons: Vec<MessageButton>,
+}
+
+/// Validate a message's button rows against the node's caps BEFORE signing.
+///
+/// Mirrors `l2-node/src/messages/validation.rs::validate_buttons` — order
+/// matters: row count, then per-row count + per-field charset/length within
+/// the loop, then the cross-row total (the binding constraint, not
+/// `MAX_BUTTON_ROWS * MAX_BUTTONS_PER_ROW`) after it, exactly as the node
+/// checks it. All length caps are BYTES — `String::len()` already measures
+/// UTF-8 bytes in Rust, unlike a JS `.length` (UTF-16 code units).
+pub fn validate_buttons(rows: &[ButtonRow]) -> Result<(), String> {
+    if rows.len() > MAX_BUTTON_ROWS {
+        return Err(format!("too many button rows (max {MAX_BUTTON_ROWS})"));
+    }
+    let mut total = 0usize;
+    for row in rows {
+        if row.buttons.is_empty() {
+            return Err("button row must not be empty".into());
+        }
+        if row.buttons.len() > MAX_BUTTONS_PER_ROW {
+            return Err(format!("too many buttons in a row (max {MAX_BUTTONS_PER_ROW})"));
+        }
+        for button in &row.buttons {
+            total += 1;
+            if button.label.is_empty() || button.label.len() > MAX_BUTTON_LABEL {
+                return Err(format!("button label must be 1-{MAX_BUTTON_LABEL} bytes"));
+            }
+            if button.label.chars().any(is_forbidden_descriptor_char) {
+                return Err("button label contains a control or bidirectional codepoint".into());
+            }
+            validate_button_command(&button.command)?;
+        }
+    }
+    if total > MAX_BUTTONS_TOTAL {
+        return Err(format!("too many buttons (max {MAX_BUTTONS_TOTAL})"));
+    }
+    Ok(())
+}
+
+/// Validate a button's `command` string in isolation — the half of
+/// `validate_buttons`' per-button check that `OgmaraClient::press_button`
+/// also needs, since a press has no `ButtonRow` to validate, only the
+/// caller-supplied command text that becomes the pressed message's `content`.
+pub fn validate_button_command(command: &str) -> Result<(), String> {
+    if command.is_empty() || command.len() > MAX_BUTTON_COMMAND {
+        return Err(format!("button command must be 1-{MAX_BUTTON_COMMAND} bytes"));
+    }
+    if command.chars().any(is_forbidden_descriptor_char) {
+        return Err("button command contains a control or bidirectional codepoint".into());
+    }
+    Ok(())
+}
+
+/// A plausible Klever bech32 wallet address shape: `klv1` + 58 alphanumeric
+/// characters (62 total). Mirrors the address check already used by
+/// `extract_mentions` below — NOT a full bech32 checksum validation, just
+/// enough to reject an empty or obviously-malformed `origin_author` locally
+/// before it ends up as a signed `mentions[]` entry.
+pub(crate) fn looks_like_klv_address(s: &str) -> bool {
+    s.starts_with("klv1") && s.len() == 62 && s[4..].chars().all(|c| c.is_ascii_alphanumeric())
+}
+
 #[cfg(test)]
 mod bot_descriptor_tests {
     use super::*;
@@ -1085,5 +1275,310 @@ mod bot_descriptor_tests {
         let bytes = rmp_serde::to_vec(&c).unwrap();
         // msgpack fixarray header for 3 elements is 0x93.
         assert_eq!(bytes[0], 0x93, "BotCommand must encode as a 3-element array");
+    }
+}
+
+// --- Message buttons (protocol §3.3, l2-node 0.131+) ---
+
+#[cfg(test)]
+mod message_button_tests {
+    use super::*;
+
+    fn button(label: &str, command: &str) -> MessageButton {
+        MessageButton { label: label.into(), command: command.into() }
+    }
+
+    fn row(buttons: Vec<MessageButton>) -> ButtonRow {
+        ButtonRow { buttons }
+    }
+
+    fn plaintext_chat() -> ChatMessage {
+        ChatMessage {
+            channel_id: 1,
+            content: "price card".into(),
+            content_rating: ContentRating::default(),
+            reply_to: None,
+            mentions: vec!["klv1bot".into()],
+            attachments: vec![],
+            enc_content: None,
+            enc_nonce: None,
+            key_epoch: None,
+            buttons: vec![],
+            via_button: false,
+        }
+    }
+
+    fn chat_edit(target: [u8; 32]) -> ChatEdit {
+        ChatEdit {
+            target_id: target,
+            channel_id: Some(1),
+            content: "price card".into(),
+            edited_at: 1,
+            title: None,
+            tags: None,
+            attachments: None,
+            buttons: None,
+            enc_content: None,
+            enc_nonce: None,
+            key_epoch: None,
+        }
+    }
+
+    #[test]
+    fn accepts_a_well_formed_button_row() {
+        assert!(validate_buttons(&[row(vec![button("15m", "/c BTC 15m"), button("1h", "/c BTC 1h")])])
+            .is_ok());
+    }
+
+    #[test]
+    fn accepts_no_buttons() {
+        assert!(validate_buttons(&[]).is_ok());
+    }
+
+    #[test]
+    fn rejects_empty_row() {
+        assert!(validate_buttons(&[row(vec![])]).is_err());
+    }
+
+    #[test]
+    fn rejects_too_many_rows() {
+        let rows = vec![row(vec![button("x", "/x")]); MAX_BUTTON_ROWS + 1];
+        assert!(validate_buttons(&rows).is_err());
+    }
+
+    #[test]
+    fn accepts_exactly_max_rows() {
+        let rows = vec![row(vec![button("x", "/x")]); MAX_BUTTON_ROWS];
+        assert!(validate_buttons(&rows).is_ok());
+    }
+
+    #[test]
+    fn rejects_too_many_buttons_in_a_row() {
+        let buttons = vec![button("x", "/x"); MAX_BUTTONS_PER_ROW + 1];
+        assert!(validate_buttons(&[row(buttons)]).is_err());
+    }
+
+    #[test]
+    fn accepts_exactly_max_buttons_per_row() {
+        let buttons = vec![button("x", "/x"); MAX_BUTTONS_PER_ROW];
+        assert!(validate_buttons(&[row(buttons)]).is_ok());
+    }
+
+    #[test]
+    fn rejects_more_than_max_total_even_within_row_and_per_row_caps() {
+        // MAX_BUTTON_ROWS * MAX_BUTTONS_PER_ROW (10 * 8 = 80) exceeds
+        // MAX_BUTTONS_TOTAL (40) — enforced at compile time by the `const _`
+        // assertion above the constants — so a message at the max of BOTH
+        // individual caps must still be rejected on the combined total.
+        let buttons = vec![button("x", "/x"); MAX_BUTTONS_PER_ROW];
+        let rows = vec![row(buttons); MAX_BUTTON_ROWS];
+        assert!(validate_buttons(&rows).is_err());
+    }
+
+    #[test]
+    fn accepts_the_true_worst_case_at_every_cap_simultaneously() {
+        let per_row = MAX_BUTTONS_PER_ROW;
+        let rows_count = MAX_BUTTON_ROWS.min(MAX_BUTTONS_TOTAL / per_row);
+        assert_eq!(rows_count * per_row, MAX_BUTTONS_TOTAL);
+        let big_label = "x".repeat(MAX_BUTTON_LABEL);
+        let big_command = format!("/{}", "y".repeat(MAX_BUTTON_COMMAND - 1));
+        let buttons = vec![button(&big_label, &big_command); per_row];
+        let rows = vec![row(buttons); rows_count];
+        assert!(validate_buttons(&rows).is_ok());
+    }
+
+    #[test]
+    fn rejects_oversize_label_measured_in_bytes_not_chars() {
+        // '描' is 3 UTF-8 bytes — 8 repeats = 24 bytes, exactly at the cap.
+        let cjk = "描".repeat(MAX_BUTTON_LABEL / 3);
+        assert!(validate_buttons(&[row(vec![button(&cjk, "/x")])]).is_ok());
+        let cjk_too_long = "描".repeat(MAX_BUTTON_LABEL / 3 + 1);
+        assert!(validate_buttons(&[row(vec![button(&cjk_too_long, "/x")])]).is_err());
+    }
+
+    #[test]
+    fn rejects_empty_label_or_command() {
+        assert!(validate_buttons(&[row(vec![button("", "/x")])]).is_err());
+        assert!(validate_buttons(&[row(vec![button("x", "")])]).is_err());
+    }
+
+    #[test]
+    fn rejects_oversize_command() {
+        let too_long = format!("/{}", "y".repeat(MAX_BUTTON_COMMAND));
+        assert!(validate_buttons(&[row(vec![button("x", &too_long)])]).is_err());
+    }
+
+    #[test]
+    fn rejects_control_and_bidi_codepoints() {
+        assert!(validate_buttons(&[row(vec![button("15m\u{202E}", "/c BTC 15m")])]).is_err());
+        assert!(validate_buttons(&[row(vec![button("15m", "/c\u{200B}BTC")])]).is_err());
+    }
+
+    #[test]
+    fn accepts_full_unicode_label_and_command() {
+        assert!(validate_buttons(&[row(vec![button("查看图表", "/图表 BTC")])]).is_ok());
+    }
+
+    #[test]
+    fn accepts_zwj_emoji_and_persian_zwnj() {
+        assert!(validate_buttons(&[row(vec![button("\u{1f44d}", "/like")])]).is_ok());
+        assert!(validate_buttons(&[row(vec![button(
+            "\u{0645}\u{06cc}\u{200c}\u{062e}\u{0648}\u{0627}\u{0647}\u{0645}",
+            "/x"
+        )])])
+        .is_ok());
+    }
+
+    // --- Wire-format positional-encoding invariants ---
+    // `build_envelope` uses `rmp_serde::to_vec` (array form), so field COUNT
+    // and ORDER on ChatMessage/ChatEdit are load-bearing wire contracts, not
+    // implementation details. These pin both against silent regression.
+
+    #[test]
+    fn chat_message_always_encodes_eleven_positional_slots() {
+        let bytes = rmp_serde::to_vec(&plaintext_chat()).unwrap();
+        // msgpack fixarray header for 11 elements is 0x9b (0x90 + 11).
+        assert_eq!(bytes[0], 0x9b, "ChatMessage must encode as an 11-element array");
+    }
+
+    #[test]
+    fn chat_edit_always_encodes_eleven_positional_slots() {
+        let bytes = rmp_serde::to_vec(&chat_edit([1u8; 32])).unwrap();
+        assert_eq!(bytes[0], 0x9b, "ChatEdit must encode as an 11-element array");
+    }
+
+    // The two element-COUNT tests above catch a field being added or
+    // removed, but are blind to a REORDER — round-trip tests are too, since
+    // Rust deserializes its own serialization correctly regardless of field
+    // order. A `ChatMessage`/`ChatEdit` reorder (e.g. swapping `buttons` and
+    // `attachments`, both `Vec`-shaped) would pass every other test in this
+    // module while silently corrupting the wire format against l2-node.
+    //
+    // Fix: serialize the SAME values as an explicit tuple in l2-node's
+    // documented field order (each position commented with the
+    // `ChatMessagePayload`/`EditPayload` field it stands for) and assert
+    // byte-IDENTICAL output against the struct. A tuple serializes to the
+    // identical msgpack positional-array shape a struct does, so this fails
+    // the instant the struct's field order diverges from the tuple's —
+    // whether or not the count or types still happen to line up.
+
+    #[test]
+    #[allow(clippy::type_complexity)] // deliberately spelled out, field-by-field, with an
+    // inline comment naming each ChatMessagePayload field — a type alias would hide exactly
+    // the thing this test exists to make legible to a reviewer diffing it against l2-node.
+    fn chat_message_field_order_matches_l2_node_exactly() {
+        let m = ChatMessage {
+            channel_id: 99,
+            content: "hi".into(),
+            content_rating: ContentRating::Teen, // non-default, so a swap with any other field is visible
+            reply_to: Some([2u8; 32]),
+            mentions: vec!["klv1a".into()],
+            attachments: vec![],
+            enc_content: None,
+            enc_nonce: None,
+            key_epoch: None,
+            buttons: vec![row(vec![button("L", "/c")])],
+            via_button: true,
+        };
+        let expected: (
+            u64,                    // channel_id
+            String,                 // content
+            ContentRating,          // content_rating
+            Option<[u8; 32]>,       // reply_to
+            Vec<String>,            // mentions
+            Vec<Attachment>,        // attachments
+            Option<Vec<u8>>,        // enc_content
+            Option<[u8; 24]>,       // enc_nonce
+            Option<u64>,            // key_epoch
+            Vec<ButtonRow>,         // buttons
+            bool,                   // via_button
+        ) = (
+            99,
+            "hi".into(),
+            ContentRating::Teen,
+            Some([2u8; 32]),
+            vec!["klv1a".into()],
+            vec![],
+            None,
+            None,
+            None,
+            vec![row(vec![button("L", "/c")])],
+            true,
+        );
+        assert_eq!(rmp_serde::to_vec(&m).unwrap(), rmp_serde::to_vec(&expected).unwrap());
+    }
+
+    #[test]
+    #[allow(clippy::type_complexity)] // see chat_message_field_order_matches_l2_node_exactly
+    fn chat_edit_field_order_matches_l2_node_exactly() {
+        let e = ChatEdit {
+            target_id: [3u8; 32],
+            channel_id: Some(7),
+            content: "edited".into(),
+            edited_at: 12345,
+            title: None,
+            tags: None,
+            attachments: None,
+            buttons: Some(vec![row(vec![button("L", "/c")])]),
+            enc_content: None,
+            enc_nonce: None,
+            key_epoch: None,
+        };
+        let expected: (
+            [u8; 32],                    // target_id
+            Option<u64>,                 // channel_id
+            String,                      // content
+            u64,                         // edited_at
+            Option<String>,              // title
+            Option<Vec<String>>,         // tags
+            Option<Vec<Attachment>>,     // attachments
+            Option<Vec<ButtonRow>>,      // buttons
+            Option<Vec<u8>>,             // enc_content
+            Option<[u8; 24]>,            // enc_nonce
+            Option<u64>,                 // key_epoch
+        ) = (
+            [3u8; 32],
+            Some(7),
+            "edited".into(),
+            12345,
+            None,
+            None,
+            None,
+            Some(vec![row(vec![button("L", "/c")])]),
+            None,
+            None,
+            None,
+        );
+        assert_eq!(rmp_serde::to_vec(&e).unwrap(), rmp_serde::to_vec(&expected).unwrap());
+    }
+
+    #[test]
+    fn buttons_and_via_button_round_trip_through_the_wire() {
+        let mut m = plaintext_chat();
+        m.via_button = true;
+        m.buttons = vec![row(vec![button("1h", "/c BTC 1h")])];
+        let bytes = rmp_serde::to_vec(&m).unwrap();
+        let decoded: ChatMessage = rmp_serde::from_slice(&bytes).unwrap();
+        assert!(decoded.via_button);
+        assert_eq!(decoded.buttons[0].buttons[0].command, "/c BTC 1h");
+    }
+
+    #[test]
+    fn chat_edit_buttons_none_vs_empty_stay_distinguishable_on_the_wire() {
+        // None = unchanged, Some([]) = explicit clear — collapsing these would
+        // make clearing a button row impossible or make every edit wipe it.
+        let round = |e: &ChatEdit| -> ChatEdit {
+            let bytes = rmp_serde::to_vec(e).unwrap();
+            rmp_serde::from_slice(&bytes).unwrap()
+        };
+
+        let mut e = chat_edit([2u8; 32]);
+        assert_eq!(round(&e).buttons, None, "None must survive as None");
+
+        e.buttons = Some(vec![]);
+        assert_eq!(round(&e).buttons, Some(vec![]), "empty must survive as empty");
+
+        e.buttons = Some(vec![row(vec![button("4h", "/c BTC 4h")])]);
+        assert_eq!(round(&e).buttons, Some(vec![row(vec![button("4h", "/c BTC 4h")])]));
     }
 }

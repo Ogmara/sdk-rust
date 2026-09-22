@@ -510,7 +510,26 @@ impl OgmaraClient {
         channel_id: u64,
         content: &str,
     ) -> Result<serde_json::Value, SdkError> {
+        self.send_message_with_buttons(channel_id, content, Vec::new()).await
+    }
+
+    /// POST /api/v1/messages — send a signed chat message with a row/grid of
+    /// interactive buttons attached (protocol §3.3).
+    ///
+    /// Any wallet may attach buttons, not only wallets whose profile declares
+    /// `is_bot`. Each button carries a `label` and a literal `command` string
+    /// that gets sent VERBATIM as the pressed message's `content` — see
+    /// `press_button`. Validated locally against the node's caps before
+    /// signing, so a bad button produces a local error instead of an opaque
+    /// HTTP rejection.
+    pub async fn send_message_with_buttons(
+        &self,
+        channel_id: u64,
+        content: &str,
+        buttons: Vec<ButtonRow>,
+    ) -> Result<serde_json::Value, SdkError> {
         let signer = self.signer.as_ref().ok_or(SdkError::AuthRequired)?;
+        validate_buttons(&buttons).map_err(SdkError::InvalidInput)?;
 
         let payload = ChatMessage {
             channel_id,
@@ -519,9 +538,116 @@ impl OgmaraClient {
             reply_to: None,
             mentions: extract_mentions(content),
             attachments: Vec::new(),
+            enc_content: None,
+            enc_nonce: None,
+            key_epoch: None,
+            buttons,
+            via_button: false,
         };
 
-        let envelope = self.build_envelope(signer, 0x01, &payload).await?;
+        let envelope = self.build_envelope(signer, MessageType::CHAT_MESSAGE, &payload).await?;
+        self.post_authenticated("/api/v1/messages", &envelope).await
+    }
+
+    /// POST /api/v1/messages — press a button attached to another message.
+    ///
+    /// Sends an ORDINARY signed `ChatMessage` — deliberately not a new
+    /// message type (protocol §3.3) — whose `content` is the button's
+    /// literal `command`, `mentions` addresses the origin message's author,
+    /// and `reply_to` points back at the origin message. Sets
+    /// `via_button: true`, which compliant clients use to suppress this
+    /// message from the default chat feed; it carries no server-side
+    /// authority — **the message still exists, is stored/relayed like any
+    /// other, and still fires a mention notification at `origin_author`.**
+    /// It is invisible in a compliant feed, not invisible to the network or
+    /// to moderation tooling, which MUST NOT rely on the default feed view.
+    ///
+    /// **The caller MUST supply `origin_msg_id`/`origin_author` fresh from
+    /// the message it is currently rendering, never a cached copy** — this
+    /// is what stops a stale/deleted origin from producing an orphaned send.
+    /// There is no confirmation step: sends immediately, the same as a typed
+    /// command needs none.
+    ///
+    /// **`command` and a button's displayed `label` are independent,
+    /// attacker-chosen strings — a button reading "Show chart" may carry
+    /// `command: "/ban alice"`, and this method signs+sends `command`
+    /// verbatim under the CALLER's own wallet with no way for this SDK to
+    /// know what the human saw.** Any wallet may attach buttons (protocol
+    /// §3.3 — not gated on `is_bot`). Any interactive caller (a TUI, a
+    /// bot-management console, anything presenting buttons to a human) MUST
+    /// display `command` — or require an explicit confirmation — before
+    /// invoking this method; treat a press exactly like the user typing
+    /// `command` themselves, because that is the authority it carries.
+    ///
+    /// `command`/`origin_author` are validated locally (length, charset,
+    /// address shape) before signing, so a malformed press produces a local
+    /// error instead of an opaque HTTP rejection — same rationale as
+    /// `send_message_with_buttons`.
+    pub async fn press_button(
+        &self,
+        channel_id: u64,
+        origin_msg_id: &[u8; 32],
+        origin_author: &str,
+        command: &str,
+    ) -> Result<serde_json::Value, SdkError> {
+        let signer = self.signer.as_ref().ok_or(SdkError::AuthRequired)?;
+        let payload = press_button_payload(channel_id, origin_msg_id, origin_author, command)
+            .map_err(SdkError::InvalidInput)?;
+
+        let envelope = self.build_envelope(signer, MessageType::CHAT_MESSAGE, &payload).await?;
+        self.post_authenticated("/api/v1/messages", &envelope).await
+    }
+
+    /// POST /api/v1/messages — edit a chat message (own, within 30 min).
+    ///
+    /// `buttons` is the button lifecycle mechanism (protocol §3.7): `None`
+    /// leaves the stored row UNCHANGED, `Some(vec![])` explicitly CLEARS it,
+    /// `Some(vec![...])` REPLACES it wholesale — e.g. a bot swapping in a
+    /// sub-menu in place, or disabling a row after it's been used. There is
+    /// no protocol-level expiry.
+    pub async fn edit_message(
+        &self,
+        channel_id: u64,
+        target_id: &[u8; 32],
+        content: &str,
+        buttons: Option<Vec<ButtonRow>>,
+    ) -> Result<serde_json::Value, SdkError> {
+        let signer = self.signer.as_ref().ok_or(SdkError::AuthRequired)?;
+        // Mirrors the node's `validate_chat_edit` (l2-node's own edit path
+        // permits empty content only when replacing it with a non-empty
+        // attachment list — this SDK never sends attachments on edit, so
+        // empty content is always rejected here).
+        if content.is_empty() {
+            return Err(SdkError::InvalidInput("content must not be empty".into()));
+        }
+        if content.len() > MAX_CHAT_CONTENT {
+            return Err(SdkError::InvalidInput(format!(
+                "content too long: {} > {MAX_CHAT_CONTENT}",
+                content.len()
+            )));
+        }
+        if let Some(rows) = &buttons {
+            validate_buttons(rows).map_err(SdkError::InvalidInput)?;
+        }
+
+        let payload = ChatEdit {
+            target_id: *target_id,
+            channel_id: Some(channel_id),
+            content: content.to_string(),
+            edited_at: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as u64,
+            title: None,
+            tags: None,
+            attachments: None,
+            buttons,
+            enc_content: None,
+            enc_nonce: None,
+            key_epoch: None,
+        };
+
+        let envelope = self.build_envelope(signer, MessageType::CHAT_EDIT, &payload).await?;
         self.post_authenticated("/api/v1/messages", &envelope).await
     }
 
@@ -1183,4 +1309,86 @@ fn extract_mentions(content: &str) -> Vec<String> {
         }
     }
     mentions
+}
+
+/// Build the `ChatMessage` payload for `OgmaraClient::press_button` — pure
+/// and network-free so the field mapping (and its local validation) can be
+/// unit-tested directly, without a mock signer or HTTP server.
+fn press_button_payload(
+    channel_id: u64,
+    origin_msg_id: &[u8; 32],
+    origin_author: &str,
+    command: &str,
+) -> Result<ChatMessage, String> {
+    validate_button_command(command)?;
+    if !looks_like_klv_address(origin_author) {
+        return Err("origin_author does not look like a klv1 address".into());
+    }
+    Ok(ChatMessage {
+        channel_id,
+        content: command.to_string(),
+        content_rating: ContentRating::default(),
+        reply_to: Some(*origin_msg_id),
+        // Deliberately NOT `extract_mentions(command)` — a press addresses
+        // only the bot that posted the origin message, not whatever
+        // addresses might appear inside the command text.
+        mentions: vec![origin_author.to_string()],
+        attachments: Vec::new(),
+        enc_content: None,
+        enc_nonce: None,
+        key_epoch: None,
+        buttons: Vec::new(),
+        via_button: true,
+    })
+}
+
+#[cfg(test)]
+mod press_button_tests {
+    use super::*;
+
+    const ORIGIN_MSG_ID: [u8; 32] = [7u8; 32];
+    const ORIGIN_AUTHOR: &str = "klv1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq";
+
+    #[test]
+    fn maps_origin_and_command_onto_the_press_payload() {
+        let payload = press_button_payload(42, &ORIGIN_MSG_ID, ORIGIN_AUTHOR, "/c BTC 1h").unwrap();
+        assert_eq!(payload.channel_id, 42);
+        assert_eq!(payload.content, "/c BTC 1h");
+        assert_eq!(payload.mentions, vec![ORIGIN_AUTHOR.to_string()]);
+        assert_eq!(payload.reply_to, Some(ORIGIN_MSG_ID));
+        assert!(payload.via_button, "a press MUST set via_button: true");
+        assert!(payload.buttons.is_empty());
+        // The three encryption placeholders stay None — see ChatMessage's
+        // doc comment on why this is load-bearing for the positional wire
+        // encoding, not just tidiness.
+        assert!(payload.enc_content.is_none());
+        assert!(payload.enc_nonce.is_none());
+        assert!(payload.key_epoch.is_none());
+    }
+
+    #[test]
+    fn does_not_extract_mentions_from_the_command_text() {
+        // A press addresses only the origin message's author — an @-address
+        // appearing inside the command text must not ALSO become a mention.
+        let payload =
+            press_button_payload(1, &ORIGIN_MSG_ID, ORIGIN_AUTHOR, "/tip @someoneelse 5").unwrap();
+        assert_eq!(payload.mentions, vec![ORIGIN_AUTHOR.to_string()]);
+    }
+
+    #[test]
+    fn rejects_an_invalid_command_locally() {
+        assert!(press_button_payload(1, &ORIGIN_MSG_ID, ORIGIN_AUTHOR, "").is_err());
+        let too_long = "/".to_string() + &"y".repeat(MAX_BUTTON_COMMAND);
+        assert!(press_button_payload(1, &ORIGIN_MSG_ID, ORIGIN_AUTHOR, &too_long).is_err());
+        assert!(
+            press_button_payload(1, &ORIGIN_MSG_ID, ORIGIN_AUTHOR, "/x\u{202E}evil").is_err(),
+            "a bidi override in the command must be rejected"
+        );
+    }
+
+    #[test]
+    fn rejects_a_malformed_origin_author() {
+        assert!(press_button_payload(1, &ORIGIN_MSG_ID, "", "/x").is_err());
+        assert!(press_button_payload(1, &ORIGIN_MSG_ID, "not-an-address", "/x").is_err());
+    }
 }
