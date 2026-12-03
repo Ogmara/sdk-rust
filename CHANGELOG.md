@@ -5,6 +5,26 @@ All notable changes to the Ogmara Rust SDK will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.17.1] - 2026-12-03
+
+### Security
+
+- `tokio` minimum raised from 1.50 to **1.54.1** (RUSTSEC-2026-0386, unsound
+  `AsyncFd::new` constructors). Runtime dependency; this floor reaches every
+  consumer.
+- `url` 2.5.9 (RUSTSEC-2026-0592: stack overflow in `Url::origin()` on nested
+  `blob:` URLs) is a transitive runtime dependency via `reqwest`. This crate
+  does not ship a `Cargo.lock`, so consumers pick it up with
+  `cargo update -p url`; our own builds and CI now resolve 2.5.9.
+- Yanked `pin-project-lite` 0.2.17 and `yoke-derive` 0.8.3 no longer resolved
+  in our builds (0.2.19 / 0.8.4).
+- RUSTSEC-2026-0620 (curve25519-dalek 4.1.3, AVX-512 backend) is recorded in
+  `.cargo/audit.toml` instead of fixed: that backend only compiles on a
+  nightly toolchain on 4.x and all builds are stable; the worst case is a
+  valid signature rejected, never a forgery. The real fix
+  (ed25519-dalek / x25519-dalek 3.x, curve25519-dalek >= 5.1.0) is a
+  major-version migration and lands with the post-quantum work.
+
 ## [0.17.0] - 2026-09-22
 
 Requires l2-node 0.131.0 for message buttons.
