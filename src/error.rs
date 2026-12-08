@@ -56,6 +56,12 @@ pub enum SdkError {
     #[error("protocol error: {0}")]
     Protocol(String),
 
+    /// The node reports a different Klever network than the configured
+    /// `expected_network` (sdk-rust 0.18.0, protocol §8.1.6). Nothing was
+    /// signed for it; never retry against that node.
+    #[error("node network \"{node}\" does not match the configured \"{expected}\"")]
+    NetworkMismatch { node: String, expected: String },
+
     /// E2E crypto failure — AEAD authentication failure, invalid key material,
     /// or a rejected low-order DH share. Deliberately opaque: never leak which
     /// step failed to a caller (timing/oracle hygiene).

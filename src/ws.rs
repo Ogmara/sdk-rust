@@ -24,15 +24,26 @@ const MAX_WS_FRAME_SIZE: usize = 4 * 1024 * 1024; // 4 MiB
 /// Fetch the node's auth binding (`network` + `node_id`) from
 /// `GET {http_base}/api/v1/health`. Used by the WS connect path, which has
 /// no client instance to cache it on.
-async fn fetch_node_binding(http_base: &str) -> Result<NodeBinding, SdkError> {
+async fn fetch_node_binding(http_base: &str, expected_network: Option<&str>) -> Result<NodeBinding, SdkError> {
     let url = format!("{}/api/v1/health", http_base);
     let health: Health = reqwest::get(&url)
         .await?
         .error_for_status()?
         .json()
         .await?;
+    binding_from_health(health, expected_network)
+}
+
+/// The auth binding from a node's `/health`; refuses a node whose network is
+/// not `expected_network` (when given) before anything is signed for it.
+pub(crate) fn binding_from_health(health: Health, expected_network: Option<&str>) -> Result<NodeBinding, SdkError> {
     match (health.node_id, health.network) {
         (Some(node_id), Some(network)) if !node_id.is_empty() && !network.is_empty() => {
+            if let Some(expected) = expected_network {
+                if network != expected {
+                    return Err(SdkError::NetworkMismatch { node: network, expected: expected.to_string() });
+                }
+            }
             Ok(NodeBinding { network, node_id })
         }
         _ => Err(SdkError::Protocol(
@@ -132,15 +143,29 @@ impl Drop for WsSubscription {
 /// Connect to the node's authenticated WebSocket endpoint.
 ///
 /// Returns a subscription handle with an event receiver and command sender.
+/// Does NOT check the node's network: prefer [`connect_with_network`] with
+/// the client's configured network.
 pub async fn connect(
     node_url: &str,
     signer: &WalletSigner,
     channels: Vec<String>,
 ) -> Result<WsSubscription, SdkError> {
+    connect_with_network(node_url, signer, channels, None).await
+}
+
+/// [`connect`], refusing a node whose `/health` network is not
+/// `expected_network` (the client's configured network) before signing the
+/// auth frame (sdk-rust 0.18.0, protocol §8.1.6).
+pub async fn connect_with_network(
+    node_url: &str,
+    signer: &WalletSigner,
+    channels: Vec<String>,
+    expected_network: Option<&str>,
+) -> Result<WsSubscription, SdkError> {
     // Resolve the node identity the auth signature binds to (audit
     // 2026-06-07 host-binding) from an unauthenticated /health fetch.
     let http_base = node_url.trim_end_matches('/');
-    let binding = fetch_node_binding(http_base).await?;
+    let binding = fetch_node_binding(http_base, expected_network).await?;
 
     // Build WebSocket URL
     let ws_url = node_url
@@ -272,4 +297,32 @@ pub async fn connect(
         command_tx: cmd_tx,
         task,
     })
+}
+
+#[cfg(test)]
+mod network_pin_tests {
+    use super::*;
+
+    fn health(network: &str) -> Health {
+        Health {
+            status: "ok".into(),
+            version: "0".into(),
+            peers: 0,
+            node_id: Some("n1".into()),
+            network: Some(network.into()),
+            features: vec![],
+            pq_kem_activation_ms: None,
+        }
+    }
+
+    #[test]
+    fn a_node_on_another_network_is_refused() {
+        assert!(matches!(
+            binding_from_health(health("testnet"), Some("mainnet")),
+            Err(SdkError::NetworkMismatch { ref node, ref expected }) if node == "testnet" && expected == "mainnet"
+        ));
+        let b = binding_from_health(health("testnet"), Some("testnet")).unwrap();
+        assert_eq!((b.network.as_str(), b.node_id.as_str()), ("testnet", "n1"));
+        assert!(binding_from_health(health("testnet"), None).is_ok());
+    }
 }

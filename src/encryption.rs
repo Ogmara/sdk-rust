@@ -24,7 +24,7 @@ pub struct DeviceEncKeypair {
 
 /// Generate a fresh device X25519 encryption keypair.
 pub fn generate_device_enc_keypair() -> DeviceEncKeypair {
-    let secret = StaticSecret::random_from_rng(rand::rngs::OsRng);
+    let secret = StaticSecret::from(crate::crypto::random_bytes::<32>());
     let public = PublicKey::from(&secret);
     DeviceEncKeypair {
         private_key: secret.to_bytes(),
@@ -128,6 +128,75 @@ pub fn enc_bind_claim(
     )
 }
 
+/// `kem_alg` of an X-Wing-768 device KEM key (§2.4).
+pub const KEM_ALG_XWING: u8 = 1;
+/// Hex length of a `kem_pub` (1216 bytes).
+pub const KEM_PUB_HEX_LEN: usize = 2432;
+
+/// A device's X-Wing KEM key (§2.4, sdk-rust 0.18.0). The seed is the private
+/// key: store it per account like the X25519 enc secret, never transmit it.
+pub struct DeviceKemKey {
+    /// 32-byte X-Wing seed.
+    pub seed: [u8; 32],
+    /// `kem_pub` (1216 bytes), lowercase hex (2432 chars), as bound and served.
+    pub kem_pub_hex: String,
+}
+
+impl Drop for DeviceKemKey {
+    fn drop(&mut self) {
+        self.seed.fill(0);
+    }
+}
+
+/// Generate a fresh device X-Wing KEM key.
+pub fn generate_device_kem_key() -> DeviceKemKey {
+    let seed = crate::xwing::xwing_random_seed();
+    let kem_pub_hex = hex::encode(crate::xwing::xwing_keygen(&seed));
+    DeviceKemKey { seed, kem_pub_hex }
+}
+
+/// Recover the `kem_pub` hex from a stored 32-byte X-Wing seed.
+pub fn kem_public_key_hex(seed: &[u8; 32]) -> String {
+    hex::encode(crate::xwing::xwing_keygen(seed))
+}
+
+fn kem_pub_bytes(kem_pub_hex: &str) -> Result<Vec<u8>, SdkError> {
+    if kem_pub_hex.len() != KEM_PUB_HEX_LEN {
+        return Err(SdkError::Crypto(format!(
+            "kem_pub must be {KEM_PUB_HEX_LEN} hex chars, got {}",
+            kem_pub_hex.len()
+        )));
+    }
+    hex::decode(kem_pub_hex).map_err(|e| SdkError::Crypto(format!("kem_pub is not hex: {e}")))
+}
+
+/// Canonical v2 claim (§2.4) the WALLET signs to bind a device encryption key
+/// TOGETHER with its X-Wing KEM key. `kem_pub` enters as the lowercase hex of
+/// Keccak-256 over its 1216 decoded bytes (never the hex text). Mirrors sdk-js
+/// `encBindClaimV2` byte for byte. `kem_alg` must be [`KEM_ALG_XWING`] (the only
+/// algorithm nodes accept; [`build_device_enc_binding_v2`] always sends it).
+pub fn enc_bind_claim_v2(
+    network: &str,
+    enc_pub_hex: &str,
+    device_id_hex: &str,
+    kem_alg: u8,
+    kem_pub_hex: &str,
+    wallet: &str,
+    ts: u64,
+) -> Result<String, SdkError> {
+    let kem_hash = hex::encode(Keccak256::digest(kem_pub_bytes(kem_pub_hex)?));
+    Ok(format!(
+        "ogmara-enc-bind-v2:{}:{}:{}:{}:{}:{}:{}",
+        network,
+        enc_pub_hex.to_lowercase(),
+        device_id_hex.to_lowercase(),
+        kem_alg,
+        kem_hash,
+        wallet,
+        ts
+    ))
+}
+
 /// Canonical claim the WALLET signs to revoke a device encryption key (§2.4).
 /// See [`enc_bind_claim`] for `network`.
 pub fn enc_revoke_claim(network: &str, enc_pub_hex: &str, wallet: &str, ts: u64) -> String {
@@ -144,6 +213,16 @@ pub fn enc_revoke_claim(network: &str, enc_pub_hex: &str, wallet: &str, ts: u64)
 struct BindPayload {
     device_id: String,
     enc_pub: String,
+}
+
+/// v2 binding payload: the v1 fields, then `kem_alg` / `kem_pub` (the node's
+/// struct order).
+#[derive(Serialize)]
+struct BindPayloadV2 {
+    device_id: String,
+    enc_pub: String,
+    kem_alg: u8,
+    kem_pub: String,
 }
 
 #[derive(Serialize)]
@@ -215,8 +294,8 @@ fn build_enc_envelope(
 /// 64-byte Klever-message signature over [`enc_bind_claim`] (run it through
 /// [`normalize_wallet_sig`] first if it came from an external wallet as a string).
 ///
-/// `network` ("testnet"/"mainnet", e.g. from the client's cached `/health`
-/// binding) binds both the envelope's msg_id AND — since the caller built
+/// `network` ("testnet"/"mainnet": the client's CONFIGURED network, the same
+/// value as `ClientConfig::expected_network` — never one a node reports) binds both the envelope's msg_id AND — since the caller built
 /// `sig` externally — MUST be the exact same value passed to
 /// [`enc_bind_claim`] when the claim was signed (audit 2026-08-16 C1);
 /// required since this builder has no client/signer object to resolve it
@@ -232,6 +311,33 @@ pub fn build_device_enc_binding(
     let payload = rmp_serde::to_vec_named(&BindPayload {
         device_id: device_id_hex.to_lowercase(),
         enc_pub: enc_pub_hex.to_lowercase(),
+    })
+    .map_err(|e| SdkError::MsgPack(e.to_string()))?;
+    build_enc_envelope("DeviceEncBinding", wallet, payload, sig, ts, network)
+}
+
+/// Build a wallet-authored v2 `DeviceEncBinding` (0x36) envelope that binds the
+/// device's X-Wing KEM key too (§2.4, l2-node 0.156.0+ with `pq_kem_v1`). `sig`
+/// is the wallet's Klever-message signature over [`enc_bind_claim_v2`] with the
+/// same arguments. Refuses a `kem_pub` that fails the X-Wing checks: once bound,
+/// that `enc_pub` could never receive a hybrid wrap.
+pub fn build_device_enc_binding_v2(
+    wallet: &str,
+    enc_pub_hex: &str,
+    device_id_hex: &str,
+    kem_pub_hex: &str,
+    sig: [u8; 64],
+    ts: u64,
+    network: &str,
+) -> Result<Vec<u8>, SdkError> {
+    if !crate::xwing::is_valid_xwing_public_key(&kem_pub_bytes(kem_pub_hex)?) {
+        return Err(SdkError::Crypto("kem_pub is not a valid X-Wing public key".into()));
+    }
+    let payload = rmp_serde::to_vec_named(&BindPayloadV2 {
+        device_id: device_id_hex.to_lowercase(),
+        enc_pub: enc_pub_hex.to_lowercase(),
+        kem_alg: KEM_ALG_XWING,
+        kem_pub: kem_pub_hex.to_lowercase(),
     })
     .map_err(|e| SdkError::MsgPack(e.to_string()))?;
     build_enc_envelope("DeviceEncBinding", wallet, payload, sig, ts, network)

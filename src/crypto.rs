@@ -35,6 +35,17 @@ pub const AEAD_TAG_LEN: usize = 16;
 /// HKDF `info` label for the ECIES key-wrap KDF (domain separation). Bump the
 /// version suffix if the wrap construction ever changes so old/new can't collide.
 const KEYWRAP_INFO: &[u8] = b"ogmara-keywrap-v1";
+/// Label of the hybrid wrap v2 (HKDF info prefix and AEAD aad prefix, §8.1).
+const KEYWRAP_V2_LABEL: &[u8] = b"ogmara-keywrap-v2";
+/// `wrap_alg` of a hybrid (X-Wing) wrap in a `ChannelKeyEnvelope` (§8.1).
+pub const WRAP_ALG_XWING: u8 = 1;
+
+/// `N` bytes from the OS CSPRNG.
+pub fn random_bytes<const N: usize>() -> [u8; N] {
+    let mut out = [0u8; N];
+    OsRng.fill_bytes(&mut out);
+    out
+}
 
 /// Encrypt `plaintext` under `key` with XChaCha20-Poly1305. Returns
 /// `ciphertext || tag` (the trailing 16 bytes are the Poly1305 tag). `aad` is
@@ -151,10 +162,11 @@ pub fn wrap_key(
     recipient_pub: &[u8; 32],
     context: &[u8],
 ) -> Result<WrappedKey, SdkError> {
-    let eph_priv = StaticSecret::random_from_rng(OsRng).to_bytes();
-    let mut nonce = [0u8; AEAD_NONCE_LEN];
-    OsRng.fill_bytes(&mut nonce);
-    wrap_key_with(k, recipient_pub, context, &eph_priv, &nonce)
+    let mut eph_priv: [u8; 32] = random_bytes();
+    let nonce: [u8; AEAD_NONCE_LEN] = random_bytes();
+    let w = wrap_key_with(k, recipient_pub, context, &eph_priv, &nonce);
+    eph_priv.fill(0);
+    w
 }
 
 /// Unwrap a [`WrappedKey`] using the recipient's device enc secret. The `context`
@@ -176,6 +188,114 @@ pub fn unwrap_key(
     }
     let mut out = [0u8; KEY_LEN];
     out.copy_from_slice(&pt);
+    Ok(out)
+}
+
+/// Where a v2 wrap belongs: bound into the wrap key, so a wrap can't be
+/// replayed for another scope, epoch or device (§8.1).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WrapV2Binding {
+    /// 32-byte key scope (`conversation_id` or the channel scope).
+    pub key_scope: [u8; 32],
+    /// 0 = DM, 1 = channel.
+    pub scope_kind: u8,
+    /// The envelope's epoch.
+    pub epoch: u64,
+    /// Target device id (32 bytes).
+    pub device_id: [u8; 32],
+}
+
+/// A key wrapped hybrid (X-Wing, `wrap_alg = 1`). On the envelope `eph_pub` is
+/// 32 zero bytes and `kem_ct` / `wrap_alg` are appended (§8.1).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WrappedKeyV2 {
+    /// X-Wing ciphertext, 1120 bytes (`kem_ct`).
+    pub kem_ct: Vec<u8>,
+    /// AEAD nonce (24 bytes).
+    pub nonce: [u8; AEAD_NONCE_LEN],
+    /// Wrapped key bytes: 48.
+    pub wrapped: Vec<u8>,
+}
+
+fn wrap_v2_info(b: &WrapV2Binding) -> Vec<u8> {
+    let mut info = Vec::with_capacity(KEYWRAP_V2_LABEL.len() + 1 + 8 + 32);
+    info.extend_from_slice(KEYWRAP_V2_LABEL);
+    info.push(b.scope_kind);
+    info.extend_from_slice(&b.epoch.to_be_bytes());
+    info.extend_from_slice(&b.device_id);
+    info
+}
+
+fn wrap_v2_aad(kem_ct: &[u8]) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(KEYWRAP_V2_LABEL.len() + kem_ct.len());
+    aad.extend_from_slice(KEYWRAP_V2_LABEL);
+    aad.extend_from_slice(kem_ct);
+    aad
+}
+
+/// Wrap `k` to a device's X-Wing key (`kem_pub`) with **caller-supplied**
+/// randomness — FOR KNOWN-ANSWER VECTORS ONLY: reusing an `eseed` or `nonce`
+/// breaks the wrap. Production code calls [`wrap_key_v2`].
+///
+/// Construction (identical to sdk-js `wrapKeyV2With`):
+/// `(kem_ct, ss) = X-Wing.Encaps(kem_pub, eseed)`,
+/// `wk = HKDF-SHA256(ikm=ss, salt=key_scope, info="ogmara-keywrap-v2" ‖ scope_kind ‖ epoch_be8 ‖ device_id)`,
+/// `wrapped = AEAD(wk, nonce, k, aad="ogmara-keywrap-v2" ‖ kem_ct)`.
+/// Errors when the recipient key fails X-Wing's checks: never wrap to it.
+pub fn wrap_key_v2_with(
+    k: &[u8; KEY_LEN],
+    recipient_kem_pub: &[u8],
+    binding: &WrapV2Binding,
+    eseed: &[u8; 64],
+    nonce: &[u8; AEAD_NONCE_LEN],
+) -> Result<WrappedKeyV2, SdkError> {
+    let mut enc = crate::xwing::xwing_encaps(recipient_kem_pub, Some(eseed))?;
+    let wk = hkdf_sha256(&enc.ss, &binding.key_scope, &wrap_v2_info(binding), KEY_LEN);
+    enc.ss.fill(0);
+    let mut wk = wk?;
+    let mut wk32 = [0u8; KEY_LEN];
+    wk32.copy_from_slice(&wk);
+    wk.fill(0);
+    let wrapped = aead_encrypt(&wk32, nonce, k, &wrap_v2_aad(&enc.ct));
+    wk32.fill(0);
+    Ok(WrappedKeyV2 {
+        kem_ct: enc.ct.to_vec(),
+        nonce: *nonce,
+        wrapped: wrapped?,
+    })
+}
+
+/// Wrap `k` to a device's X-Wing key with fresh randomness (production path).
+pub fn wrap_key_v2(k: &[u8; KEY_LEN], recipient_kem_pub: &[u8], binding: &WrapV2Binding) -> Result<WrappedKeyV2, SdkError> {
+    let mut eseed: [u8; 64] = random_bytes();
+    let nonce: [u8; AEAD_NONCE_LEN] = random_bytes();
+    let w = wrap_key_v2_with(k, recipient_kem_pub, binding, &eseed, &nonce);
+    eseed.fill(0);
+    w
+}
+
+/// Unwrap a [`WrappedKeyV2`] with the device's 32-byte X-Wing seed and the SAME
+/// binding it was wrapped for. Errors on any failure (wrong seed, epoch, device,
+/// scope, tampered `kem_ct` / nonce / wrapped). Callers MUST NOT fall back to a
+/// classic unwrap when this errors (§8.1).
+pub fn unwrap_key_v2(w: &WrappedKeyV2, kem_seed: &[u8; 32], binding: &WrapV2Binding) -> Result<[u8; KEY_LEN], SdkError> {
+    let mut ss = crate::xwing::xwing_decaps(kem_seed, &w.kem_ct)?;
+    let wk = hkdf_sha256(&ss, &binding.key_scope, &wrap_v2_info(binding), KEY_LEN);
+    ss.fill(0);
+    let mut wk = wk?;
+    let mut wk32 = [0u8; KEY_LEN];
+    wk32.copy_from_slice(&wk);
+    wk.fill(0);
+    let pt = aead_decrypt(&wk32, &w.nonce, &w.wrapped, &wrap_v2_aad(&w.kem_ct));
+    wk32.fill(0);
+    let mut pt = pt?;
+    if pt.len() != KEY_LEN {
+        pt.fill(0);
+        return Err(SdkError::Crypto("unwrapped key has wrong length".into()));
+    }
+    let mut out = [0u8; KEY_LEN];
+    out.copy_from_slice(&pt);
+    pt.fill(0);
     Ok(out)
 }
 

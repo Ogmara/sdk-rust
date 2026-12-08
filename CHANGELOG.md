@@ -5,6 +5,79 @@ All notable changes to the Ogmara Rust SDK will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.18.0] - 2026-12-08
+
+Post-quantum hardening, Phase 4 (protocol §2.4, §8.1, §8.1.6, §8.1.7), the
+Rust side of sdk-js 0.74.0; for l2-node 0.156.0+ (`pq_kem_v1`). Classic
+wraps and v1 bindings are byte-identical. This crate has no key vault, so
+vault v2 is not part of it. Source-level breaks, see Changed:
+`WalletSigner::public_key()` now returns an ed25519-dalek **3** `VerifyingKey`;
+`Health` and `ClientConfig` gained public fields (struct literals without
+`..Default::default()` must add them); `SdkError` gained `NetworkMismatch`
+(exhaustive matches must handle it).
+
+### Added
+
+- **X-Wing hybrid KEM** (ML-KEM-768 + X25519, draft-connolly-cfrg-xwing-kem-10)
+  in `xwing`: `xwing_keygen`, `xwing_encaps` (refuses an ML-KEM key that fails
+  the modulus check or a low-order X25519 half), `xwing_decaps` (never fails
+  on the ciphertext's content), `is_valid_xwing_public_key`,
+  `xwing_random_seed`, size constants. Composed from RustCrypto `ml-kem`
+  0.3.4, `x25519-dalek` and `sha3`, the same construction as sdk-js.
+- **Wrap v2:** `wrap_key_v2`, `wrap_key_v2_with` (vectors only),
+  `unwrap_key_v2`, `WrapV2Binding`, `WrappedKeyV2`, `WRAP_ALG_XWING`. The wrap
+  key binds the key scope, scope kind, epoch and target device.
+- **Device KEM key and binding v2:** `generate_device_kem_key`,
+  `kem_public_key_hex`, `enc_bind_claim_v2`, `build_device_enc_binding_v2`
+  (refuses a `kem_pub` that is not a valid X-Wing key), `KEM_ALG_XWING`,
+  `KEM_PUB_HEX_LEN`, `DeviceKemKey` (seed wiped on drop).
+- **Activation:** `pq_kem_activation_ms`, `pq_required_at`,
+  `pq_activation_matches` (mainnet 0, testnet unset, unknown network = active;
+  always pass the CONFIGURED network, never one a node reports).
+- `Health::features`, `Health::pq_kem_activation_ms`, `Health::supports`,
+  `FEATURE_PQ_KEM_V1`, `FEATURE_KEY_VAULT_V2`; `MessageType` constants for
+  0x36, 0x37, 0x38, 0x3A and 0x61.
+- `ClientConfig::expected_network` and `ws::connect_with_network`: a node
+  whose `/health` reports another network is refused before anything is
+  signed for it (protocol §8.1.6), with `SdkError::NetworkMismatch { node,
+  expected }`. Pass the same configured value as every `network` argument,
+  never the network a node reports.
+- `random_bytes::<N>()` (OS CSPRNG).
+- `tests/pq_vectors.rs` asserts the shared known-answer vectors
+  (`tests/fixtures/pq-vectors.json`, byte-identical to l2-node's and
+  sdk-js's): X-Wing official and negative cases, wrap v2 (exact bytes, wrap
+  key, the negative open cases) and the binding v2 claims and signature. It
+  is the independent check of the values sdk-js generated.
+
+### Changed
+
+- **`ed25519-dalek` 2.2 → 3.0 and `x25519-dalek` 2.0 → 3.0** (curve25519-dalek
+  5.x). Keys are now made from OS-random bytes instead of `rand_core` 0.6
+  generators; outputs are unchanged (the existing cross-impl vectors pass).
+  **Breaking:** `WalletSigner::public_key()` returns the 3.x `VerifyingKey`
+  type — a consumer on ed25519-dalek 2 must move to 3 to use it.
+- `ClientConfig` gained `expected_network` (`Default` sets `None`);
+  **breaking** only for code that builds `ClientConfig` without
+  `..Default::default()`.
+- **`Health`** gained `features` and `pq_kem_activation_ms` (both
+  `#[serde(default)]`, so old nodes still parse). **Breaking** only for code
+  that constructs `Health` with a struct literal.
+- `ml-kem` is built with `zeroize` (the ML-KEM decapsulation key is wiped on
+  drop) and `hazmat` (`encapsulate_deterministic`, used by X-Wing).
+
+Left to the app, as in sdk-js: publish v2 bindings only to nodes that list
+`pq_kem_v1`, and never bind a second, different `kem_pub` to an `enc_pub` (a
+new KEM key needs a new `enc_pub`, protocol §2.4).
+
+### Security
+
+- curve25519-dalek 5.1.0 clears RUSTSEC-2026-0620; its `.cargo/audit.toml`
+  entry is removed (the ignore list is empty).
+- **`serde_json` floor 1.0.157** (RUSTSEC-2026-0650, stack overflow parsing a
+  `Value` from untrusted input via the `RawValue` token; RUSTSEC-2026-0649).
+  Runtime dependency; this crate does not enable `raw_value` itself, but a
+  consumer's dependency graph may.
+
 ## [0.17.1] - 2026-12-03
 
 ### Security

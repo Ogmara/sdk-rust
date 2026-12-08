@@ -27,6 +27,12 @@ pub struct ClientConfig {
     pub node_url: String,
     /// Request timeout.
     pub timeout: Duration,
+    /// The Klever network this client is configured for ("testnet" /
+    /// "mainnet"; sdk-rust 0.18.0). When set, a node whose `/health` reports
+    /// another network is refused before anything is signed for it (protocol
+    /// §8.1.6). Use the same configured value for every `network` argument —
+    /// never the network a node reports.
+    pub expected_network: Option<String>,
 }
 
 /// Default production node URL.
@@ -37,6 +43,7 @@ impl Default for ClientConfig {
         Self {
             node_url: DEFAULT_NODE_URL.to_string(),
             timeout: Duration::from_secs(30),
+            expected_network: None,
         }
     }
 }
@@ -975,17 +982,7 @@ impl OgmaraClient {
         self.binding
             .get_or_try_init(|| async {
                 let health: Health = self.get("/api/v1/health").await?;
-                match (health.node_id, health.network) {
-                    (Some(node_id), Some(network))
-                        if !node_id.is_empty() && !network.is_empty() =>
-                    {
-                        Ok(NodeBinding { network, node_id })
-                    }
-                    _ => Err(SdkError::Protocol(
-                        "node /health lacks node_id/network — too old for host-bound auth"
-                            .into(),
-                    )),
-                }
+                crate::ws::binding_from_health(health, self.config.expected_network.as_deref())
             })
             .await
     }

@@ -331,6 +331,26 @@ pub struct Health {
     /// auth binding. Older nodes omit it → `None`.
     #[serde(default)]
     pub network: Option<String>,
+    /// Feature flags (e.g. [`FEATURE_PQ_KEM_V1`]); older nodes omit them.
+    #[serde(default)]
+    pub features: Vec<String>,
+    /// l2-node 0.156.0+, diagnostic only: the node's compiled
+    /// `PQ_KEM_ACTIVATION_MS`, omitted while unset. Never adopt it — compare
+    /// with [`crate::pq_activation_matches`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pq_kem_activation_ms: Option<u64>,
+}
+
+/// `/health` feature: hybrid (X-Wing) bindings and wraps (l2-node 0.156.0+).
+pub const FEATURE_PQ_KEM_V1: &str = "pq_kem_v1";
+/// `/health` feature: key vault v2 (0x3A; l2-node 0.156.0+).
+pub const FEATURE_KEY_VAULT_V2: &str = "key_vault_v2";
+
+impl Health {
+    /// Whether the node advertises `feature` in `/health` `features`.
+    pub fn supports(&self, feature: &str) -> bool {
+        self.features.iter().any(|f| f == feature)
+    }
 }
 
 /// Network stats response.
@@ -567,6 +587,13 @@ impl MessageType {
     pub const SETTINGS_SYNC: u8 = 0x33;
     pub const FOLLOW: u8 = 0x34;
     pub const UNFOLLOW: u8 = 0x35;
+    pub const DEVICE_ENC_BINDING: u8 = 0x36;
+    pub const DEVICE_ENC_REVOKE: u8 = 0x37;
+    pub const KEY_VAULT_SYNC: u8 = 0x38;
+    /// Key vault v2 (l2-node 0.156.0+, `key_vault_v2`).
+    pub const KEY_VAULT_SYNC_V2: u8 = 0x3A;
+    // E2E key distribution
+    pub const CHANNEL_KEY_ENVELOPE: u8 = 0x61;
     // Moderation
     pub const REPORT: u8 = 0x40;
     pub const COUNTER_VOTE: u8 = 0x41;

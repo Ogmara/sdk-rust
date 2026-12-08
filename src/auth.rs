@@ -246,14 +246,14 @@ mod tests {
 
     #[test]
     fn test_signer_from_random_key() {
-        let key = SigningKey::generate(&mut rand::rngs::OsRng);
+        let key = SigningKey::from_bytes(&crate::crypto::random_bytes());
         let signer = WalletSigner::from_private_key(&key.to_bytes()).unwrap();
         assert!(signer.address().starts_with("klv1"));
     }
 
     #[test]
     fn test_sign_request_produces_valid_output() {
-        let key = SigningKey::generate(&mut rand::rngs::OsRng);
+        let key = SigningKey::from_bytes(&crate::crypto::random_bytes());
         let signer = WalletSigner::from_private_key(&key.to_bytes()).unwrap();
         let (auth, addr, ts, nonce) =
             signer.sign_request("testnet", "node-abc", "GET", "/api/v1/health");
@@ -267,7 +267,7 @@ mod tests {
 
     #[test]
     fn test_sign_request_nonce_is_fresh() {
-        let key = SigningKey::generate(&mut rand::rngs::OsRng);
+        let key = SigningKey::from_bytes(&crate::crypto::random_bytes());
         let signer = WalletSigner::from_private_key(&key.to_bytes()).unwrap();
         let (_, _, _, n1) = signer.sign_request("testnet", "n", "GET", "/x");
         let (_, _, _, n2) = signer.sign_request("testnet", "n", "GET", "/x");
@@ -284,7 +284,7 @@ mod tests {
 
     #[test]
     fn dm_sync_claim_produces_a_verifiable_signature() {
-        let key = SigningKey::generate(&mut rand::rngs::OsRng);
+        let key = SigningKey::from_bytes(&crate::crypto::random_bytes());
         let signer = WalletSigner::from_private_key(&key.to_bytes()).unwrap();
         let (ts, sig_b64) = signer.dm_sync_claim("testnet", "node-abc");
 
@@ -297,7 +297,7 @@ mod tests {
 
     #[test]
     fn dm_sync_claim_is_cached_per_network_and_node() {
-        let key = SigningKey::generate(&mut rand::rngs::OsRng);
+        let key = SigningKey::from_bytes(&crate::crypto::random_bytes());
         let signer = WalletSigner::from_private_key(&key.to_bytes()).unwrap();
 
         let a = signer.dm_sync_claim("testnet", "node-abc");
@@ -320,7 +320,7 @@ mod tests {
 
     #[test]
     fn test_compute_msg_id_deterministic() {
-        let key = SigningKey::generate(&mut rand::rngs::OsRng);
+        let key = SigningKey::from_bytes(&crate::crypto::random_bytes());
         let signer = WalletSigner::from_private_key(&key.to_bytes()).unwrap();
         let id1 = signer.compute_msg_id("testnet", b"hello", 12345);
         let id2 = signer.compute_msg_id("testnet", b"hello", 12345);
@@ -332,7 +332,7 @@ mod tests {
         // C1 regression: same author/payload/timestamp must produce a
         // DIFFERENT msg_id per network — otherwise a testnet envelope's
         // msg_id would collide with its mainnet counterpart.
-        let key = SigningKey::generate(&mut rand::rngs::OsRng);
+        let key = SigningKey::from_bytes(&crate::crypto::random_bytes());
         let signer = WalletSigner::from_private_key(&key.to_bytes()).unwrap();
         let testnet_id = signer.compute_msg_id("testnet", b"hello", 12345);
         let mainnet_id = signer.compute_msg_id("mainnet", b"hello", 12345);
@@ -341,7 +341,7 @@ mod tests {
 
     #[test]
     fn test_sign_envelope() {
-        let key = SigningKey::generate(&mut rand::rngs::OsRng);
+        let key = SigningKey::from_bytes(&crate::crypto::random_bytes());
         let signer = WalletSigner::from_private_key(&key.to_bytes()).unwrap();
         let sig = signer.sign_envelope("testnet", 2, 0x01, &[0u8; 32], 12345, b"payload");
         assert_eq!(sig.len(), 64);

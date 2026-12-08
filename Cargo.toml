@@ -1,6 +1,6 @@
 [package]
 name = "ogmara-sdk"
-version = "0.17.1"
+version = "0.18.0"
 edition = "2021"
 authors = ["Ogmara Contributors"]
 license = "MIT"
@@ -32,15 +32,25 @@ tokio = { version = "1.54.1", features = ["rt", "sync", "time", "macros"] }
 
 # Serialization
 serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
+# >= 1.0.157: RUSTSEC-2026-0650 / RUSTSEC-2026-0649 (this crate ships no
+# Cargo.lock, so the floor is what protects consumers).
+serde_json = "1.0.157"
 rmp-serde = "1.3"
 
 # Cryptography (same as L2 node — Klever ecosystem)
-ed25519-dalek = { version = "2.2", features = ["rand_core"] }
-x25519-dalek = { version = "2.0", features = ["static_secrets"] }
+# 3.x pulls curve25519-dalek >= 5.1.0 (clears RUSTSEC-2026-0620). Keys are
+# made from OsRng bytes (`crypto::random_bytes`), so no rand_core feature.
+ed25519-dalek = "3.0"
+x25519-dalek = { version = "3.0", features = ["static_secrets"] }
+# ML-KEM-768 half of the X-Wing hybrid KEM (protocol §8.1). Composed by hand
+# in `xwing.rs` (post-quantum plan D3), same construction as sdk-js.
+# `zeroize`: wipe the ML-KEM decapsulation key on drop. `hazmat`: we call
+# `encapsulate_deterministic` (the X-Wing encapsulation takes its own `m`).
+ml-kem = { version = "0.3.4", features = ["zeroize", "hazmat"] }
 sha3 = "0.10"
-# SHA-256 for proof-of-work challenges (audit 2026-06-07 W4). 0.10 to share
-# the digest 0.10 trait ecosystem with sha3, avoiding a duplicate digest dep.
+# SHA-256 for proof-of-work challenges (audit 2026-06-07 W4). 0.10 shares the
+# digest 0.10 traits with sha3 0.10 / hkdf 0.12 used here; dalek 3 and ml-kem
+# bring the 0.11 / 0.12 line in transitively (harmless duplicates).
 sha2 = "0.10"
 bech32 = "0.11"
 rand = "0.8"
