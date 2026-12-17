@@ -5,6 +5,15 @@ All notable changes to the Ogmara Rust SDK will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.19.0] - 2026-12-16
+
+### Changed
+
+- **Testnet post-quantum activation set: `PQ_KEM_ACTIVATION_MS_TESTNET` =
+  `Some(1_799_366_400_000)` (2027-01-08T00:00:00Z)**, the same value as sdk-js
+  0.75.0 and l2-node 0.157.0 (protocol §8.1.6). `pq_activation_matches` now
+  requires a testnet node to report it. Mainnet unchanged (`Some(0)`).
+
 ## [0.18.0] - 2026-12-08
 
 Post-quantum hardening, Phase 4 (protocol §2.4, §8.1, §8.1.6, §8.1.7), the

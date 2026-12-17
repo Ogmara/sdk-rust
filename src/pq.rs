@@ -10,8 +10,9 @@ use crate::types::Health;
 
 /// Mainnet: hybrid-only from launch.
 pub const PQ_KEM_ACTIVATION_MS_MAINNET: Option<u64> = Some(0);
-/// Testnet: unset (never active) until the fleet and clients switch.
-pub const PQ_KEM_ACTIVATION_MS_TESTNET: Option<u64> = None;
+/// Testnet: 2027-01-08T00:00:00Z (sdk-rust 0.19.0, plan Phase 7; the same
+/// value as sdk-js 0.75.0 and l2-node 0.157.0). Unset (`None`) before 0.19.0.
+pub const PQ_KEM_ACTIVATION_MS_TESTNET: Option<u64> = Some(1_799_366_400_000);
 
 /// This client's activation instant for `network`. An unknown network is
 /// treated as already active (`Some(0)`): fail closed, never wrap classic.
@@ -55,10 +56,12 @@ mod tests {
     #[test]
     fn activation_table_fails_closed() {
         assert!(pq_required_at("mainnet", 1));
-        assert!(!pq_required_at("testnet", u64::MAX));
+        assert!(!pq_required_at("testnet", 1_799_366_400_000 - 1));
+        assert!(pq_required_at("testnet", 1_799_366_400_000));
         assert!(pq_required_at("devnet", 1));
         assert!(pq_required_at("", 1));
-        assert!(pq_activation_matches(&health(None), "testnet"));
+        assert!(!pq_activation_matches(&health(None), "testnet"));
+        assert!(pq_activation_matches(&health(Some(1_799_366_400_000)), "testnet"));
         assert!(!pq_activation_matches(&health(Some(5)), "testnet"));
         assert!(pq_activation_matches(&health(Some(0)), "mainnet"));
         assert!(!pq_activation_matches(&health(None), "mainnet"));
