@@ -1,6 +1,6 @@
 [package]
 name = "ogmara-sdk"
-version = "0.19.0"
+version = "0.20.0"
 edition = "2021"
 authors = ["Ogmara Contributors"]
 license = "MIT"
@@ -10,22 +10,20 @@ keywords = ["ogmara", "klever", "chat", "decentralized", "sdk"]
 
 [dependencies]
 # HTTP client
-reqwest = { version = "0.13", features = ["json"] }
+reqwest = { version = "0.13", features = ["json", "multipart"] }
 
 # WebSocket
 tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
 futures-util = "0.3"
 
-# Transitive via reqwest/tokio-tungstenite/rustls-platform-verifier — not
-# called directly, pinned here only to force a version floor. RUSTSEC-2026-0285
+# Used in `ws.rs` to choose the crypto provider. Also transitive via reqwest/
+# tokio-tungstenite/rustls-platform-verifier, where it forces a version floor. RUSTSEC-2026-0285
 # (medium, TLS 1.3 handshake messages accepted across encryption level
 # boundaries) affects <0.23.45. This crate has no committed `Cargo.lock` (a
 # library, per convention — consumers resolve their own), so a local
 # `cargo update` doesn't protect anyone else's build; an explicit direct
 # dependency does, since it participates in every consumer's resolution.
-# Remove once reqwest/tokio-tungstenite's own declared ranges guarantee
-# >=0.23.45 without help.
-rustls = ">=0.23.45"
+rustls = { version = "0.23.45", features = ["aws_lc_rs"] }
 
 # Async runtime
 tokio = { version = "1.54.1", features = ["rt", "sync", "time", "macros"] }
@@ -53,6 +51,8 @@ sha3 = "0.10"
 # bring the 0.11 / 0.12 line in transitively (harmless duplicates).
 sha2 = "0.10"
 bech32 = "0.11"
+# Node IDs (same crate as the L2 node).
+bs58 = "0.5"
 rand = "0.8"
 base64 = "0.22"
 
@@ -64,6 +64,8 @@ hex = "0.4"
 tracing = "0.1"
 chacha20poly1305 = "0.10"
 hkdf = "0.12"
+# Wipes the decoded private key in `WalletSigner::from_hex`.
+zeroize = "1.8"
 
 [dev-dependencies]
 tokio = { version = "1.54.1", features = ["full", "test-util"] }

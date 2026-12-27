@@ -3,6 +3,8 @@
 //! Connects to the authenticated WebSocket endpoint (/api/v1/ws)
 //! and provides an async stream of events.
 
+use std::time::Duration;
+
 use futures_util::{SinkExt, StreamExt};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -11,38 +13,44 @@ use tokio_tungstenite::tungstenite::Message;
 use tracing::{debug, warn};
 
 use crate::auth::{NodeBinding, WalletSigner};
-use crate::error::SdkError;
+use crate::client::{ClientConfig, OgmaraClient};
+use crate::error::{clean_text, SdkError};
 use crate::types::{Health, WsEvent};
 
 // Inbound frame/message size caps (audit 2026-06-07 W2). The SDK connects to
 // nodes discovered from untrusted SC/gossip; a hostile node could otherwise
 // stream a multi-GB frame and OOM the client. These bounds reject oversized
 // frames during the protocol read instead of buffering them.
-const MAX_WS_MESSAGE_SIZE: usize = 16 * 1024 * 1024; // 16 MiB
+// The largest real event is a 64 KiB news post, about 300 KB as JSON.
+// An oversized one ends the connection, so there is room for padded messages.
+const MAX_WS_MESSAGE_SIZE: usize = 4 * 1024 * 1024; // 4 MiB
 const MAX_WS_FRAME_SIZE: usize = 4 * 1024 * 1024; // 4 MiB
 
-/// Fetch the node's auth binding (`network` + `node_id`) from
-/// `GET {http_base}/api/v1/health`. Used by the WS connect path, which has
-/// no client instance to cache it on.
-async fn fetch_node_binding(http_base: &str, expected_network: Option<&str>) -> Result<NodeBinding, SdkError> {
-    let url = format!("{}/api/v1/health", http_base);
-    let health: Health = reqwest::get(&url)
-        .await?
-        .error_for_status()?
-        .json()
-        .await?;
-    binding_from_health(health, expected_network)
-}
+/// Longest wait for the connection to be established.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The auth binding from a node's `/health`; refuses a node whose network is
-/// not `expected_network` (when given) before anything is signed for it.
-pub(crate) fn binding_from_health(health: Health, expected_network: Option<&str>) -> Result<NodeBinding, SdkError> {
+/// not `expected_network` or whose ID is not `expected_node_id` before anything
+/// is signed for it.
+pub(crate) fn binding_from_health(
+    health: Health,
+    expected_network: &str,
+    expected_node_id: &str,
+) -> Result<NodeBinding, SdkError> {
     match (health.node_id, health.network) {
         (Some(node_id), Some(network)) if !node_id.is_empty() && !network.is_empty() => {
-            if let Some(expected) = expected_network {
-                if network != expected {
-                    return Err(SdkError::NetworkMismatch { node: network, expected: expected.to_string() });
-                }
+            // Both go into signed text with ':' as separator, and into errors.
+            let network_ok = network.len() <= 32
+                && network.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+            let node_id_ok = node_id.len() <= 128 && node_id.bytes().all(|b| b.is_ascii_alphanumeric());
+            if !network_ok || !node_id_ok {
+                return Err(SdkError::Protocol("node /health has a malformed node_id or network".into()));
+            }
+            if network != expected_network {
+                return Err(SdkError::NetworkMismatch { node: network, expected: expected_network.into() });
+            }
+            if node_id != expected_node_id {
+                return Err(SdkError::NodeMismatch { node: node_id, expected: expected_node_id.into() });
             }
             Ok(NodeBinding { network, node_id })
         }
@@ -77,7 +85,8 @@ enum WsCommand {
 }
 
 impl WsSubscription {
-    /// Receive the next event, or `None` once the connection closes.
+    /// Receive the next event, or `None` once the connection closes. The SDK
+    /// does not reconnect: connect again and fetch what was missed.
     ///
     /// Replaces direct access to the (now private) `events` field, which `Drop`
     /// (audit 2026-06-07 W5) prevents moving out of the struct.
@@ -142,35 +151,29 @@ impl Drop for WsSubscription {
 
 /// Connect to the node's authenticated WebSocket endpoint.
 ///
+/// Needs the `expected_network` and `expected_node_id` of `config`, like every
+/// login. [`OgmaraClient::subscribe`] uses those of an existing client.
+///
 /// Returns a subscription handle with an event receiver and command sender.
-/// Does NOT check the node's network: prefer [`connect_with_network`] with
-/// the client's configured network.
+/// `channels` does not filter: the node also sends events of all other public
+/// channels and of news, so check `Envelope::channel_id`.
 pub async fn connect(
-    node_url: &str,
+    config: &ClientConfig,
     signer: &WalletSigner,
     channels: Vec<String>,
-) -> Result<WsSubscription, SdkError> {
-    connect_with_network(node_url, signer, channels, None).await
-}
-
-/// [`connect`], refusing a node whose `/health` network is not
-/// `expected_network` (the client's configured network) before signing the
-/// auth frame (sdk-rust 0.18.0, protocol §8.1.6).
-pub async fn connect_with_network(
-    node_url: &str,
-    signer: &WalletSigner,
-    channels: Vec<String>,
-    expected_network: Option<&str>,
 ) -> Result<WsSubscription, SdkError> {
     // Resolve the node identity the auth signature binds to (audit
-    // 2026-06-07 host-binding) from an unauthenticated /health fetch.
-    let http_base = node_url.trim_end_matches('/');
-    let binding = fetch_node_binding(http_base, expected_network).await?;
+    // 2026-06-07 host-binding) from an unauthenticated /health fetch. Goes
+    // through the HTTP client for its URL check, timeout, size limit and
+    // redirect rules.
+    let client = OgmaraClient::new(config.clone())?;
+    let binding = client.fetch_binding().await?;
 
-    // Build WebSocket URL
-    let ws_url = node_url
-        .replace("http://", "ws://")
-        .replace("https://", "wss://");
+    // The client's form of the URL has no trailing slash, which the node would
+    // answer with 404.
+    let ws_url = client
+        .node_url()
+        .replacen("http", "ws", 1);
     let ws_url = format!("{}/api/v1/ws", ws_url);
 
     debug!(url = %ws_url, "Connecting to WebSocket");
@@ -181,10 +184,16 @@ pub async fn connect_with_network(
     let ws_config = WebSocketConfig::default()
         .max_message_size(Some(MAX_WS_MESSAGE_SIZE))
         .max_frame_size(Some(MAX_WS_FRAME_SIZE));
-    let (ws_stream, _) =
-        tokio_tungstenite::connect_async_with_config(&ws_url, Some(ws_config), false)
-            .await
-            .map_err(|e| SdkError::WebSocket(format!("connect failed: {}", e)))?;
+    // With several rustls backends in one program and no default chosen, rustls
+    // panics on the first TLS connection. An existing choice is kept.
+    if rustls::crypto::CryptoProvider::get_default().is_none() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    }
+    let connecting = tokio_tungstenite::connect_async_with_config(&ws_url, Some(ws_config), false);
+    let (ws_stream, _) = tokio::time::timeout(CONNECT_TIMEOUT, connecting)
+        .await
+        .map_err(|_| SdkError::WebSocket("connect timed out".into()))?
+        .map_err(|e| SdkError::WebSocket(format!("connect failed: {}", e)))?;
 
     let (mut write, mut read) = ws_stream.split();
 
@@ -227,6 +236,7 @@ pub async fn connect_with_network(
     // Spawn the WebSocket event loop. The JoinHandle is retained on the
     // subscription (audit 2026-06-07 W5) so Drop can abort it.
     let task = tokio::spawn(async move {
+        let mut warned = false;
         loop {
             tokio::select! {
                 // Read from WebSocket
@@ -240,7 +250,17 @@ pub async fn connect_with_network(
                                     }
                                 }
                                 Err(e) => {
-                                    debug!(error = %e, "Failed to parse WS event");
+                                    // Not fatal: a newer node may send events this
+                                    // SDK does not know. Visible, because dropping
+                                    // events silently hides real decoding bugs, but
+                                    // only once, so a node cannot flood the log.
+                                    let error = clean_text(&e.to_string());
+                                    if warned {
+                                        debug!(%error, "Ignored an unreadable WS event");
+                                    } else {
+                                        warn!(%error, "Ignored an unreadable WS event (further ones at debug level)");
+                                        warned = true;
+                                    }
                                 }
                             }
                         }
@@ -318,11 +338,17 @@ mod network_pin_tests {
     #[test]
     fn a_node_on_another_network_is_refused() {
         assert!(matches!(
-            binding_from_health(health("testnet"), Some("mainnet")),
+            binding_from_health(health("testnet"), "mainnet", "n1"),
             Err(SdkError::NetworkMismatch { ref node, ref expected }) if node == "testnet" && expected == "mainnet"
         ));
-        let b = binding_from_health(health("testnet"), Some("testnet")).unwrap();
+        let b = binding_from_health(health("testnet"), "testnet", "n1").unwrap();
         assert_eq!((b.network.as_str(), b.node_id.as_str()), ("testnet", "n1"));
-        assert!(binding_from_health(health("testnet"), None).is_ok());
+        assert!(matches!(
+            binding_from_health(health("testnet"), "testnet", "n2"),
+            Err(SdkError::NodeMismatch { ref node, ref expected }) if node == "n1" && expected == "n2"
+        ));
+        for bad in ["test net", "testnet:x", "testnet\n", &"t".repeat(33)] {
+            assert!(matches!(binding_from_health(health(bad), bad, "n1"), Err(SdkError::Protocol(_))), "{bad:?}");
+        }
     }
 }

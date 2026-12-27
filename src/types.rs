@@ -89,42 +89,75 @@ impl Channel {
 /// apart; the node hard-rejects any other version.
 pub const PROTOCOL_VERSION: u8 = 2;
 
-/// A message envelope as returned by the API.
+/// A message envelope as the node's API and WebSocket return it (JSON). Not the
+/// signed MessagePack form, see `SignedEnvelope`.
+///
+/// The fields after `relay_path` are added by the node for display. They are not
+/// signed, and which of them are present depends on the endpoint.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Envelope {
     pub version: u8,
+    /// One of the [`MessageType`] constants. The node sends the type's name; one
+    /// this SDK does not know becomes [`MessageType::UNKNOWN`], so that a newer
+    /// message does not make the whole list unreadable.
+    #[serde(with = "msg_type_name")]
     pub msg_type: u8,
     #[serde(with = "hex_bytes_32")]
     pub msg_id: [u8; 32],
     pub author: String,
     pub timestamp: u64,
     pub lamport_ts: u64,
-    /// Raw MessagePack payload bytes.
-    #[serde(with = "base64_bytes")]
+    /// Raw MessagePack payload bytes, e.g. a [`ChatMessage`] or [`NewsPost`] for
+    /// `rmp_serde::from_slice`. EMPTY when the message is deleted or its latest
+    /// edit cannot be read. After an edit this is the edited content, which
+    /// `msg_id` and `signature` do not cover.
+    #[serde(default, deserialize_with = "null_as_default")]
     pub payload: Vec<u8>,
     /// Ed25519 signature bytes.
-    #[serde(with = "base64_bytes")]
     pub signature: Vec<u8>,
     #[serde(default)]
     pub relay_path: Vec<String>,
+
+    /// Channel of a live chat event (WebSocket only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_id: Option<u64>,
+    /// Hex ID of the message that a live edit, deletion or reaction applies to
+    /// (WebSocket only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_msg_id: Option<String>,
+    #[serde(default)]
+    pub deleted: bool,
+    #[serde(default)]
+    pub edited: bool,
+    /// Unix milliseconds of the latest edit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_edited_at: Option<u64>,
+    /// The author is muted in this channel.
+    #[serde(default)]
+    pub muted: bool,
+    /// Chat reactions, emoji to count.
+    #[serde(default)]
+    pub reactions: std::collections::HashMap<String, u64>,
+    /// News reactions, emoji to count.
+    #[serde(default)]
+    pub reaction_counts: std::collections::HashMap<String, u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repost_count: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comment_count: Option<u64>,
 }
 
 // --- Content Rating ---
 
 /// Voluntary content rating for messages.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[repr(u8)]
 pub enum ContentRating {
+    #[default]
     General = 0x00,
     Teen = 0x01,
     Mature = 0x02,
     Explicit = 0x03,
-}
-
-impl Default for ContentRating {
-    fn default() -> Self {
-        Self::General
-    }
 }
 
 // --- Chat Message ---
@@ -225,7 +258,18 @@ pub struct Attachment {
 
 // --- News ---
 
-/// News post payload for sending.
+/// Who can read a news post. The post is not encrypted: nodes leave a
+/// `Followers` post out of what they show to others, but store it readable.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum Visibility {
+    #[default]
+    Public = 0x00,
+    Followers = 0x01,
+}
+
+/// News post payload. Field order is load-bearing: it is sent as an array and
+/// must match the node's `NewsPostPayload`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NewsPost {
     pub title: String,
@@ -236,6 +280,8 @@ pub struct NewsPost {
     pub tags: Vec<String>,
     #[serde(default)]
     pub attachments: Vec<Attachment>,
+    #[serde(default)]
+    pub visibility: Visibility,
 }
 
 // --- DM ---
@@ -294,6 +340,14 @@ pub struct FollowerListResponse {
     pub page: u32,
 }
 
+/// A news post with its comments.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NewsPostResponse {
+    pub post: Envelope,
+    #[serde(default)]
+    pub comments: Vec<Envelope>,
+}
+
 /// Personal feed response.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FeedResponse {
@@ -307,7 +361,11 @@ pub struct FeedResponse {
 /// Network node info for failover.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NodeInfo {
+    /// Ogmara node ID (the anchorer identity), not a libp2p PeerId.
     pub node_id: String,
+    /// libp2p PeerId. Missing for a node known only from a cached announcement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_id: Option<String>,
     pub api_endpoint: Option<String>,
     pub channels: Option<Vec<u64>>,
     pub user_count: Option<u32>,
@@ -476,6 +534,7 @@ pub struct PresenceResponse {
 /// 90.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct KnownNode {
+    /// libp2p PeerId, or the Ogmara node ID while the PeerId is not known.
     pub peer_id: String,
     pub url: Option<String>,
     pub attestation: Attestation,
@@ -526,6 +585,8 @@ pub fn compute_trust_score(node: &KnownNode) -> u8 {
 pub struct UploadResult {
     pub cid: String,
     pub size: u64,
+    /// MIME type the node recorded for the file.
+    pub mime_type: Option<String>,
     pub thumbnail_cid: Option<String>,
 }
 
@@ -535,9 +596,26 @@ pub struct UploadResult {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type")]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum WsEvent {
+    /// A chat or news envelope, including edits, deletions and reactions.
     Message { envelope: Envelope },
     Dm { envelope: Envelope },
+    /// Somebody joined or left a channel you are in, or was removed from it.
+    /// `action` is `join`, `leave`, `kick` or `ban`.
+    ChannelMembersChanged {
+        channel_id: u64,
+        action: String,
+        member: String,
+        #[serde(default)]
+        key_epoch_floor: Option<u64>,
+    },
+    /// A channel you were in was deleted.
+    ChannelDeleted { channel_id: u64 },
+    /// Another of your devices changed your synced settings.
+    SettingsChanged,
+    /// A bot changed its command list.
+    BotCommandsChanged { address: String },
     Notification { mention: serde_json::Value },
     Presence { channel_id: String, online: Vec<String> },
     Error { code: u16, message: String },
@@ -549,6 +627,8 @@ pub enum WsEvent {
 pub struct MessageType;
 
 impl MessageType {
+    /// Stands for a type name this SDK does not know. Never sent.
+    pub const UNKNOWN: u8 = 0x00;
     // Chat
     pub const CHAT_MESSAGE: u8 = 0x01;
     pub const CHAT_EDIT: u8 = 0x02;
@@ -573,6 +653,7 @@ impl MessageType {
     pub const CHANNEL_PIN_MESSAGE: u8 = 0x19;
     pub const CHANNEL_UNPIN_MESSAGE: u8 = 0x1A;
     pub const CHANNEL_INVITE: u8 = 0x1B;
+    pub const CHANNEL_DELETE: u8 = 0x1C;
     // News
     pub const NEWS_POST: u8 = 0x20;
     pub const NEWS_EDIT: u8 = 0x21;
@@ -593,6 +674,7 @@ impl MessageType {
     /// Key vault v2 (l2-node 0.156.0+, `key_vault_v2`).
     pub const KEY_VAULT_SYNC_V2: u8 = 0x3A;
     // E2E key distribution
+    pub const PRIVATE_CHANNEL_KEY_DISTRIBUTION: u8 = 0x60;
     pub const CHANNEL_KEY_ENVELOPE: u8 = 0x61;
     // Moderation
     pub const REPORT: u8 = 0x40;
@@ -601,6 +683,65 @@ impl MessageType {
     pub const CHANNEL_UNMUTE: u8 = 0x43;
     // Account Management
     pub const DELETION_REQUEST: u8 = 0x50;
+
+    /// The name an envelope carries for `msg_type`: the node's Rust variant
+    /// name. The number itself is only used in the signature. Sent on the wire
+    /// it would be read as a position in the node's enum and so select a
+    /// different message type.
+    pub fn wire_name(msg_type: u8) -> Option<&'static str> {
+        Some(match msg_type {
+            Self::CHAT_MESSAGE => "ChatMessage",
+            Self::CHAT_EDIT => "ChatEdit",
+            Self::CHAT_DELETE => "ChatDelete",
+            Self::CHAT_REACTION => "ChatReaction",
+            Self::DIRECT_MESSAGE => "DirectMessage",
+            Self::DIRECT_MESSAGE_EDIT => "DirectMessageEdit",
+            Self::DIRECT_MESSAGE_DELETE => "DirectMessageDelete",
+            Self::DIRECT_MESSAGE_REACTION => "DirectMessageReaction",
+            Self::CHANNEL_CREATE => "ChannelCreate",
+            Self::CHANNEL_UPDATE => "ChannelUpdate",
+            Self::CHANNEL_JOIN => "ChannelJoin",
+            Self::CHANNEL_LEAVE => "ChannelLeave",
+            Self::CHANNEL_ADD_MODERATOR => "ChannelAddModerator",
+            Self::CHANNEL_REMOVE_MODERATOR => "ChannelRemoveModerator",
+            Self::CHANNEL_KICK => "ChannelKick",
+            Self::CHANNEL_BAN => "ChannelBan",
+            Self::CHANNEL_UNBAN => "ChannelUnban",
+            Self::CHANNEL_PIN_MESSAGE => "ChannelPinMessage",
+            Self::CHANNEL_UNPIN_MESSAGE => "ChannelUnpinMessage",
+            Self::CHANNEL_INVITE => "ChannelInvite",
+            Self::CHANNEL_DELETE => "ChannelDelete",
+            Self::NEWS_POST => "NewsPost",
+            Self::NEWS_EDIT => "NewsEdit",
+            Self::NEWS_DELETE => "NewsDelete",
+            Self::NEWS_COMMENT => "NewsComment",
+            Self::NEWS_REACTION => "NewsReaction",
+            Self::NEWS_REPOST => "NewsRepost",
+            Self::PROFILE_UPDATE => "ProfileUpdate",
+            Self::DEVICE_DELEGATION => "DeviceDelegation",
+            Self::DEVICE_REVOCATION => "DeviceRevocation",
+            Self::SETTINGS_SYNC => "SettingsSync",
+            Self::FOLLOW => "Follow",
+            Self::UNFOLLOW => "Unfollow",
+            Self::DEVICE_ENC_BINDING => "DeviceEncBinding",
+            Self::DEVICE_ENC_REVOKE => "DeviceEncRevoke",
+            Self::KEY_VAULT_SYNC => "KeyVaultSync",
+            Self::KEY_VAULT_SYNC_V2 => "KeyVaultSyncV2",
+            Self::PRIVATE_CHANNEL_KEY_DISTRIBUTION => "PrivateChannelKeyDistribution",
+            Self::CHANNEL_KEY_ENVELOPE => "ChannelKeyEnvelope",
+            Self::REPORT => "Report",
+            Self::COUNTER_VOTE => "CounterVote",
+            Self::CHANNEL_MUTE => "ChannelMute",
+            Self::CHANNEL_UNMUTE => "ChannelUnmute",
+            Self::DELETION_REQUEST => "DeletionRequest",
+            _ => return None,
+        })
+    }
+
+    /// The type with this [`Self::wire_name`].
+    pub fn from_wire_name(name: &str) -> Option<u8> {
+        (0..=u8::MAX).find(|t| Self::wire_name(*t) == Some(name))
+    }
 }
 
 // --- News Engagement types ---
@@ -750,27 +891,27 @@ mod hex_bytes_32 {
     }
 }
 
-mod base64_bytes {
-    use base64::Engine;
-    use serde::{self, Deserialize, Deserializer, Serializer};
+mod msg_type_name {
+    use super::MessageType;
+    use serde::{Deserialize, Deserializer, Serializer};
 
-    pub fn serialize<S>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
-        serializer.serialize_str(&encoded)
+    pub fn serialize<S: Serializer>(msg_type: &u8, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(MessageType::wire_name(*msg_type).unwrap_or("Unknown"))
     }
 
-    pub fn deserialize<'de, D>(deserializer: D) -> Result<Vec<u8>, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let s = String::deserialize(deserializer)?;
-        base64::engine::general_purpose::STANDARD
-            .decode(&s)
-            .map_err(serde::de::Error::custom)
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u8, D::Error> {
+        let name = String::deserialize(deserializer)?;
+        Ok(MessageType::from_wire_name(&name).unwrap_or(MessageType::UNKNOWN))
     }
+}
+
+/// The node sends `null` for the payload of a deleted message.
+fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::deserialize(deserializer)?.unwrap_or_default())
 }
 
 #[cfg(test)]
@@ -956,7 +1097,7 @@ pub struct ChannelBotsResponse {
 /// `U+200C` ZWNJ and `U+200D` ZWJ are deliberately permitted (ZWJ is required
 /// for emoji sequences, ZWNJ for Persian and Indic orthography, and neither can
 /// reorder surrounding text).
-fn is_forbidden_descriptor_char(c: char) -> bool {
+pub(crate) fn is_forbidden_descriptor_char(c: char) -> bool {
     matches!(c,
         '\u{0}'..='\u{1F}'
         | '\u{7F}'
@@ -1254,7 +1395,7 @@ mod bot_descriptor_tests {
     }
 
     #[test]
-    fn none_and_empty_stay_distinguishable_ON_THE_WIRE() {
+    fn none_and_empty_stay_distinguishable_on_the_wire() {
         // The validator accepting both proves nothing — what matters is that the
         // ENCODING keeps them apart, because `None` means "leave the stored list
         // alone" and `Some(vec![])` means "clear it". Collapsing them would make

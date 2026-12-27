@@ -5,6 +5,119 @@ All notable changes to the Ogmara Rust SDK will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.20.0] - 2026-12-27
+
+News posting, media, and nodes found through the smart contract. **Upgrade in any case:** no earlier version
+could send a signed message or read one back, see Fixed.
+
+### Added
+
+- `OgmaraClient::build_news_post`, `send_envelope` and `post_news`. Building
+  and sending are separate so a caller can store the `SignedEnvelope`
+  (`msg_id`, `timestamp`, `bytes`) first and resend the same bytes after a lost
+  answer. The node answers 409 to a copy, so a retry cannot post twice.
+- **Nodes come from the smart contract:** `OgmaraClient::connect` takes the
+  registered node of `expected_network` that answers first, or checks the one in
+  `node_url`, which must be the registered `https` address without a port. It
+  gives up after a minute. A node that anchors with a separate wallet cannot be
+  verified this way and needs `node_url` and `expected_node_id` by hand. New `discovery` module with `Registry` and `RegisteredNode`.
+- `NewsPost::visibility` (`Public` or `Followers`). Code that builds a `NewsPost`
+  literal must add it.
+- Media on IPFS: `upload_media` for public files, `upload_encrypted_media`,
+  `download_media` and `media_url`.
+- `send_chat_message` for chat messages with attachments, a reply or mentions.
+- `OgmaraClient::subscribe` opens the live connection of a client.
+- `news` module: `validate_news_post`, `validate_upload` and the node's limits,
+  checked before signing or sending, and `normalize_tag`, the only form in which the node indexes tags.
+- `UploadResult::mime_type`. Code that builds an `UploadResult` literal must
+  add it.
+- `MessageType::wire_name` and `from_wire_name`, and the constants `UNKNOWN`,
+  `CHANNEL_DELETE` and `PRIVATE_CHANNEL_KEY_DISTRIBUTION`.
+- `Envelope` carries what the node adds for display: `deleted`, `edited`,
+  `last_edited_at`, `muted`, `reactions`, `reaction_counts`, `repost_count`,
+  `comment_count`, and for live events `channel_id` and `target_msg_id`.
+- `WsEvent::ChannelMembersChanged`, `ChannelDeleted`, `SettingsChanged` and
+  `BotCommandsChanged`. The enum is now `#[non_exhaustive]`: a `match` needs a
+  `_` arm.
+- `NodeInfo::peer_id`.
+- LICENSE file (MIT, as already declared in `Cargo.toml`).
+
+### Changed
+
+- reqwest's `multipart` feature is enabled.
+- Proof of work runs on a blocking thread instead of stalling the async runtime,
+  one at a time, for at most 60 seconds including the wait, and stops when its request is dropped.
+- `OgmaraClient::new` refuses node URLs that are not plain `http(s)` addresses
+  and drops a trailing slash, which used to break every signed call.
+- `SdkError::Api` messages are cut to 500 characters without control characters.
+- `get_news_post` returns a `NewsPostResponse` (`post`, `comments`) instead of a
+  `serde_json::Value`. The preview of the original that the node adds to a repost
+  is not included: decode `NewsRepostPayload` and fetch the post by `original_id`.
+- `Envelope` serializes to the node's JSON form instead of number, hex and base64.
+- **Everything that is signed needs `ClientConfig::expected_network` and
+  `expected_node_id`**, also logging in to read bookmarks or the feed.
+  `OgmaraClient::connect` fills in the ID; set it by hand for a node that is not
+  registered. See Security.
+- `ws::connect` takes the `ClientConfig` instead of a URL.
+- `SdkError` is now `#[non_exhaustive]` and has `NodeMismatch`.
+- The first unreadable WebSocket event of a connection is logged as a warning.
+- Cleared the existing clippy warnings; no change in behaviour.
+
+### Fixed
+
+- **Every signed envelope was undecodable for the node** (HTTP 400): it was
+  written in the JSON form, with the message type as a number and the binary
+  fields as hex and base64 text. Envelopes now use the node's MessagePack form,
+  the same values sdk-js sends. Affects all calls that send a signed message.
+- **No message could be read:** `list_news`, `get_channel_messages`, `get_feed`,
+  `list_bookmarks` and `get_channel_pins` failed as soon as the answer held one
+  message, and every live message and DM was dropped without a trace. The SDK
+  expected the type as a number and the bytes as base64; the node sends the
+  type's name, arrays of bytes, and `null` as the payload of a deleted message. A type
+  this SDK does not know no longer makes a list unreadable.
+- `get_known_nodes` listed a node twice, each time with too low a score, because
+  it compared the on-chain node ID with the gossip PeerId.
+- WebSocket: a node URL with a trailing slash led to a 404, and connecting could
+  hang forever (now 30 seconds at most, plus up to 30 for `/health`).
+- `wss://` connections panicked in programs that enable more than one rustls
+  backend.
+- `get_known_nodes` no longer calls a merely connected node on-chain. That now
+  needs an anchor or a gossip record the node verified on-chain.
+- README: the WebSocket example did not compile, and automatic failover was
+  advertised but never existed. The `send_dm` docs named the wrong cipher.
+- The first request of a new wallet failed with 401 after its proof of work was
+  solved, because the retry repeated auth headers whose nonce was already used.
+  The retry is now signed anew.
+- A long-running client got stuck when the node forgot the wallet (429). It now
+  solves the new challenge. A node that came back with another identity is
+  reported as `NodeMismatch`.
+
+### Removed
+
+- `DEFAULT_NODE_URL`, a single server that no longer answers. `ClientConfig`
+  has no default node any more; use `OgmaraClient::connect`.
+- `ws::connect_with_network`: `ws::connect` always checks the network now.
+- `OgmaraClient::discover_nodes`, whose result was never used. See `Registry`.
+
+### Security
+
+- A node could name another node's ID in `/health` and use the login it received
+  at that node. The ID must now be the expected one, which `connect` computes
+  from the node's registered public key.
+- Redirects are no longer followed. They passed the auth headers and signed body
+  on to whatever host the node named, and a 302 made a lost post look sent.
+- A node that changed its network or ID during a session is noticed when it
+  answers 401, and nothing more is signed for it.
+- `upload_media` refuses an answer whose size differs from the file.
+- Lower limits: 4 MiB for answers returned as `serde_json::Value`, 4 MiB for a
+  WebSocket message. JSON error texts are cut to 500 characters.
+- The response size limit now also holds for answers without a Content-Length.
+- Caller-supplied path parts and cursors (addresses, message IDs) are
+  percent-encoded.
+- `node_id`, `network` and uploaded CIDs from the node are checked for shape.
+- `WalletSigner::from_hex` wipes its copy of the key and no longer quotes part of
+  a malformed key. Auth headers are marked sensitive.
+
 ## [0.19.0] - 2026-12-16
 
 ### Changed

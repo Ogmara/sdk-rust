@@ -9,11 +9,11 @@
 //! use ogmara_sdk::{OgmaraClient, ClientConfig, WalletSigner};
 //!
 //! # async fn example() -> Result<(), ogmara_sdk::SdkError> {
-//! // Create a client (no auth — read-only)
-//! let client = OgmaraClient::new(ClientConfig {
-//!     node_url: "http://localhost:41721".into(),
+//! // Find a registered node in the smart contract (no auth — read-only)
+//! let client = OgmaraClient::connect(ClientConfig {
+//!     expected_network: Some("testnet".into()), // or "mainnet"
 //!     ..Default::default()
-//! })?;
+//! }).await?;
 //!
 //! // Read public data
 //! let health = client.health().await?;
@@ -35,19 +35,33 @@
 //! # }
 //! ```
 //!
+//! ## Posting News
+//!
+//! ```rust,no_run
+//! use ogmara_sdk::{NewsPost, OgmaraClient};
+//!
+//! # async fn example(client: OgmaraClient) -> Result<(), ogmara_sdk::SdkError> {
+//! let envelope = client.build_news_post(&NewsPost {
+//!     title: "Hello".into(),
+//!     content: "First **post**".into(),
+//!     content_rating: Default::default(),
+//!     tags: vec!["klever".into()],
+//!     attachments: vec![],
+//!     visibility: Default::default(),
+//! }).await?;
+//! // Store envelope.msg_id_hex() and envelope.bytes here, then send. After a
+//! // lost answer send the same bytes again; error 409 means it is posted.
+//! client.send_envelope(&envelope.bytes).await?;
+//! # Ok(())
+//! # }
+//! ```
+//!
 //! ## WebSocket Subscriptions
 //!
 //! ```rust,no_run
-//! use ogmara_sdk::{WalletSigner, ws};
-//!
-//! # async fn example() -> Result<(), ogmara_sdk::SdkError> {
-//! let signer = WalletSigner::from_hex("your_hex_private_key")?;
-//! let mut sub = ws::connect_with_network(
-//!     "http://localhost:41721",
-//!     &signer,
-//!     vec!["1".into(), "2".into()], // channel IDs
-//!     Some("testnet"),              // your configured network
-//! ).await?;
+//! # async fn example(client: ogmara_sdk::OgmaraClient) -> Result<(), ogmara_sdk::SdkError> {
+//! // The client needs a signer.
+//! let mut sub = client.subscribe(vec!["1".into(), "2".into()]).await?; // channel IDs
 //!
 //! // Receive events
 //! while let Some(event) = sub.recv().await {
@@ -61,9 +75,11 @@ pub mod auth;
 pub mod client;
 pub mod commands;
 pub mod crypto;
+pub mod discovery;
 pub mod encryption;
 pub mod error;
 pub mod media;
+pub mod news;
 pub mod pow;
 pub mod pq;
 pub mod types;
@@ -90,6 +106,12 @@ pub use xwing::{
     XWingEncapsulation, XWING_CIPHERTEXT_LEN, XWING_ESEED_LEN, XWING_PUBLIC_KEY_LEN,
     XWING_SEED_LEN, XWING_SHARED_SECRET_LEN,
 };
+pub use discovery::{Registry, RegisteredNode};
 pub use error::SdkError;
+pub use news::{
+    normalize_tag, validate_news_post, validate_upload, SignedEnvelope, ALLOWED_MIME_PREFIXES,
+    MAX_ATTACHMENTS, MAX_NEWS_CONTENT, MAX_NEWS_TAGS, MAX_NEWS_TITLE, MAX_TAG_LENGTH,
+    MAX_UPLOAD_BYTES, MAX_UPLOAD_FILENAME,
+};
 pub use pow::{PowChallenge, PowSolution};
 pub use types::*;

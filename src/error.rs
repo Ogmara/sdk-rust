@@ -4,13 +4,15 @@ use thiserror::Error;
 
 /// Errors returned by the Ogmara SDK.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum SdkError {
     /// HTTP request failed.
     #[error("HTTP error: {0}")]
     Http(#[from] reqwest::Error),
 
-    /// JSON parsing error.
-    #[error("JSON error: {0}")]
+    /// JSON parsing error. Its text can quote the node's answer, so it is cut
+    /// like the one of `Api`; the inner error's own text is not.
+    #[error("JSON error: {}", clean_text(&.0.to_string()))]
     Json(#[from] serde_json::Error),
 
     /// WebSocket error.
@@ -18,6 +20,9 @@ pub enum SdkError {
     WebSocket(String),
 
     /// API returned an error response.
+    ///
+    /// `message` is text from the node, cut to 500 characters and stripped of
+    /// control characters. Still untrusted: escape it before showing it as HTML.
     #[error("API error ({status}): {message}")]
     Api { status: u16, message: String },
 
@@ -43,8 +48,8 @@ pub enum SdkError {
     #[error("node unreachable: {0}")]
     NodeUnreachable(String),
 
-    /// All nodes failed (failover exhausted).
-    #[error("all nodes unreachable")]
+    /// No registered node was usable (`OgmaraClient::connect`).
+    #[error("no usable node found")]
     AllNodesDown,
 
     /// MessagePack serialization error.
@@ -57,14 +62,29 @@ pub enum SdkError {
     Protocol(String),
 
     /// The node reports a different Klever network than the configured
-    /// `expected_network` (sdk-rust 0.18.0, protocol §8.1.6). Nothing was
-    /// signed for it; never retry against that node.
+    /// `expected_network` (sdk-rust 0.18.0, protocol §8.1.6). Checked before the
+    /// first signature and again when the node answers 401; never retry against that node.
     #[error("node network \"{node}\" does not match the configured \"{expected}\"")]
     NetworkMismatch { node: String, expected: String },
+
+    /// The node is not the one in `ClientConfig::expected_node_id`. If this
+    /// happens during a session, the node may already have received logins, valid
+    /// only at the expected node, and messages, valid on the whole network. A node that was set up again also has a new ID: connect
+    /// again instead of retrying.
+    #[error("node ID \"{node}\" does not match the expected \"{expected}\"")]
+    NodeMismatch { node: String, expected: String },
 
     /// E2E crypto failure — AEAD authentication failure, invalid key material,
     /// or a rejected low-order DH share. Deliberately opaque: never leak which
     /// step failed to a caller (timing/oracle hygiene).
     #[error("crypto error: {0}")]
     Crypto(String),
+}
+
+/// Make node-supplied text safe to put into an error, which usually ends up in
+/// a log: short, and without line breaks or terminal codes.
+pub(crate) fn clean_text(text: &str) -> String {
+    const MAX_CHARS: usize = 500;
+    let clean = |c| if crate::types::is_forbidden_descriptor_char(c) { ' ' } else { c };
+    text.chars().take(MAX_CHARS).map(clean).collect::<String>().trim().to_string()
 }

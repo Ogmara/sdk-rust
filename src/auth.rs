@@ -19,7 +19,7 @@ const KLEVER_MSG_PREFIX: &[u8] = b"\x17Klever Signed Message:\n";
 /// The node identity an auth signature binds to (audit 2026-06-07
 /// host-binding). Fetched once from `GET /api/v1/health` and cached by the
 /// client; binding `{network, node_id}` defeats cross-node replay.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NodeBinding {
     /// Klever network ("testnet" / "mainnet").
     pub network: String,
@@ -86,16 +86,10 @@ impl WalletSigner {
 
     /// Create a signer from a hex-encoded private key.
     pub fn from_hex(hex_key: &str) -> Result<Self, SdkError> {
-        let bytes = hex::decode(hex_key)
-            .map_err(|e| SdkError::InvalidKey(format!("invalid hex: {}", e)))?;
-        if bytes.len() != 32 {
-            return Err(SdkError::InvalidKey(format!(
-                "expected 32 bytes, got {}",
-                bytes.len()
-            )));
-        }
-        let mut key = [0u8; 32];
-        key.copy_from_slice(&bytes);
+        // Wiped on drop, and the error must not quote any part of the key.
+        let mut key = zeroize::Zeroizing::new([0u8; 32]);
+        hex::decode_to_slice(hex_key, key.as_mut())
+            .map_err(|_| SdkError::InvalidKey("expected 64 hex characters".into()))?;
         Self::from_private_key(&key)
     }
 
@@ -113,8 +107,10 @@ impl WalletSigner {
     ///
     /// The signature is bound to the target node's `network` + `node_id`
     /// plus a fresh single-use `nonce` (audit 2026-06-07 host-binding), so
-    /// a captured header is neither portable to another node nor replayable
-    /// to this one.
+    /// a captured header works neither on another node nor twice on this one.
+    /// Take both from your own configuration or the smart contract, never from
+    /// the node's `/health` alone: a hostile node can name another node there
+    /// and use the header at that one. `OgmaraClient` checks this.
     ///
     /// Returns `(auth_b64, address, timestamp_ms, nonce)`.
     pub fn sign_request(
@@ -161,6 +157,11 @@ impl WalletSigner {
         let claim_string = build_dm_sync_auth_claim(node_id, &self.address, network, timestamp);
         let signature = sign_klever_message(&self.signing_key, claim_string.as_bytes());
         let sig_b64 = base64::engine::general_purpose::STANDARD.encode(signature.to_bytes());
+        // One entry per node is normal; a node that keeps changing its id must
+        // not grow this without end.
+        if cache.len() >= 32 {
+            cache.clear();
+        }
         cache.insert(key, (timestamp, sig_b64.clone()));
         (timestamp.to_string(), sig_b64)
     }

@@ -89,6 +89,14 @@ fn has_leading_zeros(hash: &[u8], n: u8) -> bool {
 /// unbounded work. Also bounds the nonce search at `u32::MAX` iterations,
 /// matching the JS solver's safety cap.
 pub fn solve_challenge(challenge: &PowChallenge) -> Result<u64, SdkError> {
+    solve_until(challenge, || false)
+}
+
+/// Like [`solve_challenge`], but gives up soon after `stop` returns true.
+pub(crate) fn solve_until(
+    challenge: &PowChallenge,
+    stop: impl Fn() -> bool,
+) -> Result<u64, SdkError> {
     if challenge.difficulty > MAX_POW_DIFFICULTY {
         return Err(SdkError::Protocol(format!(
             "PoW difficulty {} exceeds client max {} — refusing to solve",
@@ -104,6 +112,9 @@ pub fn solve_challenge(challenge: &PowChallenge) -> Result<u64, SdkError> {
     base.update(prefix_bytes);
 
     for nonce in 0u64..=u32::MAX as u64 {
+        if nonce % 4096 == 0 && stop() {
+            return Err(SdkError::Protocol("PoW stopped: cancelled or took too long".into()));
+        }
         let mut hasher = base.clone();
         hasher.update(nonce.to_le_bytes());
         let hash = hasher.finalize();
@@ -149,6 +160,17 @@ mod tests {
             hex::encode(hash),
             challenge.difficulty
         );
+    }
+
+    #[test]
+    fn stops_when_told_to() {
+        let hard = PowChallenge {
+            challenge_id: "hard".into(),
+            prefix: "00".into(),
+            difficulty: MAX_POW_DIFFICULTY,
+            expires_at: 0,
+        };
+        assert!(matches!(solve_until(&hard, || true), Err(SdkError::Protocol(_))));
     }
 
     #[test]
