@@ -3,7 +3,10 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use ogmara_sdk::{ClientConfig, MessageType, NewsPost, OgmaraClient, Registry, SdkError, WalletSigner};
+use ogmara_sdk::{
+    Attachment, BotCommand, ButtonRow, ChatMessage, ClientConfig, MessageButton, MessageType, NewsPost,
+    OgmaraClient, Registry, SdkError, WalletSigner,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
@@ -492,24 +495,106 @@ async fn an_upload_error_reaches_the_caller() {
     assert!(matches!(result, Err(SdkError::Api { status: 503, .. })), "{result:?}");
 }
 
+/// The apps read fields by name and message IDs as raw bytes. The payload is
+/// looked at without the SDK's types, which would read other forms too.
 #[tokio::test]
-async fn every_message_type_the_sdk_sends_uses_its_name() {
+async fn the_apps_can_read_every_message_the_sdk_sends() {
     let ok = (200, r#"{"ok":true}"#);
-    let (url, seen) = node("testnet", vec![ok; 6]).await;
+    let (url, seen) = node("testnet", vec![ok; 13]).await;
     let client = client(url);
+    let id = [0xab; 32];
+    let author = client.address().unwrap().to_string();
+    let button = MessageButton { label: "Go".into(), command: "/go".into() };
+    let file = Attachment {
+        cid: "bafy".into(), mime_type: "image/png".into(), size_bytes: 3, filename: None, thumbnail_cid: None,
+    };
+    let bot = BotCommand { name: "c".into(), description: "d".into(), args_hint: None };
+    let reply = ChatMessage {
+        channel_id: 1, content: "hi".into(), content_rating: Default::default(), reply_to: Some(id), mentions: vec![],
+        attachments: vec![file.clone()], enc_content: None, enc_nonce: None, key_epoch: None,
+        buttons: vec![ButtonRow { buttons: vec![button] }], via_button: false,
+    };
+
+    client.post_news(&NewsPost { attachments: vec![file], ..post() }).await.unwrap();
+    client.send_chat_message(&reply).await.unwrap();
     client.send_message(1, "hi").await.unwrap();
-    client.edit_message(1, &[1; 32], "hi", None).await.unwrap();
+    client.press_button(1, &id, &author, "/go").await.unwrap();
+    client.edit_message(1, &id, "hi", None).await.unwrap();
+    client.react_to_news(&id, "👍", false).await.unwrap();
+    client.repost_news(&id, "klv1x", None).await.unwrap();
     client.follow("klv1x").await.unwrap();
     client.unfollow("a/../b?c").await.unwrap();
     client.update_profile(Some("Bot"), None, None, None).await.unwrap();
-    client.repost_news(&[1; 32], "klv1x", None).await.unwrap();
+    client.set_bot_commands(None, vec![bot]).await.unwrap();
+    client.mute_user(1, "klv1x", 60, None).await.unwrap();
+    client.unmute_user(1, "klv1x").await.unwrap();
+
     let seen = seen.lock().unwrap();
-    assert_eq!(seen[3].line, "DELETE /api/v1/users/a%2F..%2Fb%3Fc/follow HTTP/1.1");
-    let names: Vec<String> = seen
+    assert_eq!(seen[8].line, "DELETE /api/v1/users/a%2F..%2Fb%3Fc/follow HTTP/1.1");
+    let sent: Vec<(String, rmpv::Value)> = seen
         .iter()
-        .map(|r| rmp_serde::from_slice::<NodeEnvelope>(&r.body).unwrap().msg_type)
+        .map(|r| {
+            let envelope: NodeEnvelope = rmp_serde::from_slice(&r.body).unwrap();
+            (envelope.msg_type, rmpv::decode::read_value(&mut &envelope.payload[..]).unwrap())
+        })
         .collect();
-    assert_eq!(names, ["ChatMessage", "ChatEdit", "Follow", "Unfollow", "ProfileUpdate", "NewsRepost"]);
+    let names: Vec<&str> = sent.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(names, [
+        "NewsPost", "ChatMessage", "ChatMessage", "ChatMessage", "ChatEdit", "NewsReaction", "NewsRepost",
+        "Follow", "Unfollow", "ProfileUpdate", "ProfileUpdate", "ChannelMute", "ChannelUnmute",
+    ]);
+    // The complete names, as the node and the apps know them: the node ignores
+    // a name it does not know, so a renamed field would get lost silently.
+    let keys = |value: &rmpv::Value| -> String {
+        let fields = value.as_map().expect("fields by name");
+        fields.iter().map(|(key, _)| key.as_str().unwrap()).collect::<Vec<_>>().join(" ")
+    };
+    let chat_fields = "channel_id content content_rating reply_to mentions attachments enc_content enc_nonce \
+                       key_epoch buttons via_button";
+    let profile_fields = "display_name avatar_cid bio bot";
+    let fields = [
+        "title content content_rating tags attachments visibility",
+        chat_fields,
+        chat_fields,
+        chat_fields,
+        "target_id channel_id content edited_at title tags attachments buttons enc_content enc_nonce key_epoch",
+        "target_id channel_id emoji remove",
+        "original_id original_author comment",
+        "target",
+        "target",
+        profile_fields,
+        profile_fields,
+        "channel_id target_user duration_secs reason",
+        "channel_id target_user",
+    ];
+    for ((name, payload), want) in sent.iter().zip(fields) {
+        assert_eq!(keys(payload), want, "{name}");
+    }
+    assert_eq!(keys(&sent[0].1["attachments"][0]), "cid mime_type size_bytes filename thumbnail_cid");
+    assert_eq!(keys(&sent[1].1["buttons"][0]), "buttons");
+    assert_eq!(keys(&sent[1].1["buttons"][0]["buttons"][0]), "label command");
+    assert_eq!(keys(&sent[10].1["bot"]), "is_bot handle commands");
+    assert_eq!(keys(&sent[10].1["bot"]["commands"][0]), "name description args_hint");
+
+    let news = &sent[0].1;
+    assert_eq!((news["title"].as_str(), news["content"].as_str()), (Some("Hello"), Some("First **post**")));
+    assert_eq!(news["attachments"][0]["cid"].as_str(), Some("bafy"));
+    let chat = &sent[1].1;
+    assert_eq!(chat["buttons"][0]["buttons"][0]["command"].as_str(), Some("/go"));
+    assert_eq!(chat["attachments"][0]["mime_type"].as_str(), Some("image/png"));
+    assert_eq!(sent[3].1["via_button"].as_bool(), Some(true));
+    assert_eq!(sent[10].1["bot"]["commands"][0]["name"].as_str(), Some("c"));
+    for (at, field) in [(1, "reply_to"), (3, "reply_to"), (4, "target_id"), (5, "target_id"), (6, "original_id")] {
+        assert_eq!(sent[at].1[field], rmpv::Value::Binary(id.to_vec()), "{} {field}", names[at]);
+    }
+}
+
+#[tokio::test]
+async fn a_payload_without_field_names_is_not_signed() {
+    let client = client("http://127.0.0.1:1".into());
+    let by_position = rmp_serde::to_vec(&("klv1x", [0u8; 32], "x")).unwrap();
+    assert!(matches!(client.send_dm("klv1x", by_position).await, Err(SdkError::InvalidInput(_))));
+    assert!(matches!(client.send_dm("klv1x", vec![]).await, Err(SdkError::InvalidInput(_))));
 }
 
 #[tokio::test]

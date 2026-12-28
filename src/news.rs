@@ -209,8 +209,7 @@ mod tests {
         assert!(normalize_tag(&"a".repeat(65)).is_none());
     }
 
-    /// The node's `NewsPostPayload`, field for field. The SDK sends positional
-    /// arrays, so this proves the order.
+    /// The node's `NewsPostPayload`, field for field.
     #[test]
     fn payload_decodes_with_the_node_field_layout() {
         #[derive(Debug, Default, PartialEq, serde::Deserialize)]
@@ -238,7 +237,7 @@ mod tests {
             visibility: crate::types::Visibility::Followers,
             ..post()
         };
-        let got: NodeNewsPost = rmp_serde::from_slice(&rmp_serde::to_vec(&sent).unwrap()).unwrap();
+        let got: NodeNewsPost = rmp_serde::from_slice(&crate::types::encode_payload(&sent).unwrap()).unwrap();
         assert_eq!(got.title, sent.title);
         assert_eq!(got.content, sent.content);
         assert_eq!(got.content_rating, sent.content_rating);
@@ -248,7 +247,7 @@ mod tests {
         assert_eq!(got.attachments[0].size_bytes, 3);
         assert_eq!(got.visibility, Visibility::Followers);
 
-        // Posts of SDK versions before 0.20.0 end before `visibility`.
+        // Older SDK versions sent the fields by position, without `visibility`.
         let old = rmp_serde::to_vec(&("t", "c", ContentRating::General, ["g"], [attachment()])).unwrap();
         let old: NewsPost = rmp_serde::from_slice(&old).unwrap();
         assert_eq!(old.visibility, crate::types::Visibility::Public);

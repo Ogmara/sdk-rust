@@ -147,6 +147,28 @@ pub struct Envelope {
     pub comment_count: Option<u64>,
 }
 
+// --- Payload encoding ---
+
+/// Encode a message payload: MessagePack with field names, IDs as raw bytes.
+///
+/// The node also accepts fields by position, but the apps read them by name and
+/// would show such a message empty.
+pub fn encode_payload<T: Serialize>(payload: &T) -> Result<Vec<u8>, crate::SdkError> {
+    rmp_serde::to_vec_named(payload).map_err(|e| crate::SdkError::MsgPack(e.to_string()))
+}
+
+/// Serde would write an array of numbers, which the mobile app ignores.
+fn id_as_bytes<S: serde::Serializer>(id: &[u8; 32], serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_bytes(id)
+}
+
+fn optional_id_as_bytes<S: serde::Serializer>(id: &Option<[u8; 32]>, serializer: S) -> Result<S::Ok, S::Error> {
+    match id {
+        Some(id) => serializer.serialize_bytes(id),
+        None => serializer.serialize_none(),
+    }
+}
+
 // --- Content Rating ---
 
 /// Voluntary content rating for messages.
@@ -162,36 +184,27 @@ pub enum ContentRating {
 
 // --- Chat Message ---
 
-/// Chat message payload for sending.
-///
-/// **Field order is LOAD-BEARING.** `build_envelope` uses `rmp_serde::to_vec`
-/// — the POSITIONAL array encoding, not the named-map form — so these fields
-/// must match `l2-node/src/messages/types.rs::ChatMessagePayload`'s
-/// declaration order EXACTLY: `channel_id, content, content_rating, reply_to,
-/// mentions, attachments, enc_content, enc_nonce, key_epoch, buttons,
-/// via_button`. `enc_content`/`enc_nonce`/`key_epoch` are unused by this SDK
-/// (no encrypted-channel support) but MUST stay present and always `None` —
-/// omitting them would shift `buttons`/`via_button` two and three positions
-/// to the left on the wire, where the node would try to decode a button row
-/// as ciphertext and reject (or worse, silently misparse) the message.
+/// Chat message payload for sending. The field names are the wire format, see
+/// [`encode_payload`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatMessage {
     pub channel_id: u64,
     pub content: String,
     #[serde(default)]
     pub content_rating: ContentRating,
+    #[serde(serialize_with = "optional_id_as_bytes")]
     pub reply_to: Option<[u8; 32]>,
     #[serde(default)]
     pub mentions: Vec<String>,
     #[serde(default)]
     pub attachments: Vec<Attachment>,
-    /// Always `None` — positional placeholder only, see the struct doc.
+    /// Always `None`: this SDK cannot encrypt channel messages yet.
     #[serde(default)]
     pub enc_content: Option<Vec<u8>>,
-    /// Always `None` — positional placeholder only, see the struct doc.
+    /// Always `None`: this SDK cannot encrypt channel messages yet.
     #[serde(default)]
     pub enc_nonce: Option<[u8; 24]>,
-    /// Always `None` — positional placeholder only, see the struct doc.
+    /// Always `None`: this SDK cannot encrypt channel messages yet.
     #[serde(default)]
     pub key_epoch: Option<u64>,
     /// <= `MAX_BUTTON_ROWS`. Validate with `validate_buttons` before signing.
@@ -208,14 +221,9 @@ pub struct ChatMessage {
 /// Chat edit payload — the button lifecycle mechanism (protocol §3.7), and
 /// the only edit capability this SDK exposes today (content + buttons only;
 /// title/tags/attachments overrides are chat-inapplicable or not yet wired).
-///
-/// **Field order is LOAD-BEARING**, same positional-array reasoning as
-/// `ChatMessage` above — must match
-/// `l2-node/src/messages/types.rs::EditPayload` exactly: `target_id,
-/// channel_id, content, edited_at, title, tags, attachments, buttons,
-/// enc_content, enc_nonce, key_epoch`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatEdit {
+    #[serde(serialize_with = "id_as_bytes")]
     pub target_id: [u8; 32],
     pub channel_id: Option<u64>,
     pub content: String,
@@ -235,13 +243,13 @@ pub struct ChatEdit {
     /// in place — there is no protocol-level expiry.
     #[serde(default)]
     pub buttons: Option<Vec<ButtonRow>>,
-    /// Always `None` — positional placeholder only, see `ChatMessage`'s doc.
+    /// Always `None`: this SDK cannot encrypt channel messages yet.
     #[serde(default)]
     pub enc_content: Option<Vec<u8>>,
-    /// Always `None` — positional placeholder only.
+    /// Always `None`: this SDK cannot encrypt channel messages yet.
     #[serde(default)]
     pub enc_nonce: Option<[u8; 24]>,
-    /// Always `None` — positional placeholder only.
+    /// Always `None`: this SDK cannot encrypt channel messages yet.
     #[serde(default)]
     pub key_epoch: Option<u64>,
 }
@@ -268,8 +276,7 @@ pub enum Visibility {
     Followers = 0x01,
 }
 
-/// News post payload. Field order is load-bearing: it is sent as an array and
-/// must match the node's `NewsPostPayload`.
+/// News post payload.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NewsPost {
     pub title: String,
@@ -763,6 +770,7 @@ pub struct NewsReactionsResponse {
 /// Reaction payload for sending.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReactionPayload {
+    #[serde(serialize_with = "id_as_bytes")]
     pub target_id: [u8; 32],
     pub channel_id: Option<u64>,
     pub emoji: String,
@@ -792,6 +800,7 @@ pub struct ChannelUnmutePayload {
 /// News repost payload for sending.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NewsRepostPayload {
+    #[serde(serialize_with = "id_as_bytes")]
     pub original_id: [u8; 32],
     pub original_author: String,
     pub comment: Option<String>,
@@ -1017,15 +1026,6 @@ pub struct BotCommand {
     /// but does NOT strip HTML or markdown. Render as plain text.
     pub description: String,
     /// e.g. `"<symbol> [days]"`. Same untrusted-text rules as `description`.
-    ///
-    /// Deliberately NOT `skip_serializing_if`. `build_envelope` uses
-    /// `rmp_serde::to_vec` — the POSITIONAL array encoding — where skipping a
-    /// field shrinks the emitted array. That happens to decode today only
-    /// because this field is last and the node declares it `#[serde(default)]`,
-    /// so a shrunk array still fills the tail. Relying on that makes field order
-    /// load-bearing in a way nothing enforces: add a field after this one, or
-    /// reorder, and values silently land on the wrong fields. Always emitting
-    /// the slot costs one byte and removes the invariant entirely.
     #[serde(default)]
     pub args_hint: Option<String>,
 }
@@ -1400,11 +1400,8 @@ mod bot_descriptor_tests {
         // ENCODING keeps them apart, because `None` means "leave the stored list
         // alone" and `Some(vec![])` means "clear it". Collapsing them would make
         // clearing a command list impossible, or make every republish wipe one.
-        //
-        // `build_envelope` uses `rmp_serde::to_vec`, the POSITIONAL array form,
-        // so this also pins that no field silently changes the array's shape.
         let round = |d: &BotDescriptor| -> BotDescriptor {
-            let bytes = rmp_serde::to_vec(d).unwrap();
+            let bytes = encode_payload(d).unwrap();
             rmp_serde::from_slice(&bytes).unwrap()
         };
 
@@ -1417,13 +1414,12 @@ mod bot_descriptor_tests {
         d.commands = Some(cmd("Chart"));
         assert_eq!(round(&d).commands, Some(cmd("Chart")));
 
-        // args_hint must round-trip in BOTH states without shifting positions.
         d.commands = Some(vec![BotCommand {
             name: "c".into(),
             description: "Chart".into(),
             args_hint: None,
         }]);
-        assert_eq!(round(&d), d, "args_hint: None must not shrink the array");
+        assert_eq!(round(&d), d, "args_hint: None must round-trip");
 
         d.commands = Some(vec![BotCommand {
             name: "c".into(),
@@ -1433,17 +1429,6 @@ mod bot_descriptor_tests {
         assert_eq!(round(&d), d, "args_hint: Some must round-trip");
     }
 
-    #[test]
-    fn a_command_always_encodes_three_positional_slots() {
-        // Guards the invariant directly: under array encoding a skipped field
-        // shrinks the array, which only decodes while the skipped field is last.
-        // Pinning the length means adding a field after `args_hint` fails here
-        // rather than silently corrupting the wire format.
-        let c = BotCommand { name: "c".into(), description: "d".into(), args_hint: None };
-        let bytes = rmp_serde::to_vec(&c).unwrap();
-        // msgpack fixarray header for 3 elements is 0x93.
-        assert_eq!(bytes[0], 0x93, "BotCommand must encode as a 3-element array");
-    }
 }
 
 // --- Message buttons (protocol §3.3, l2-node 0.131+) ---
@@ -1597,135 +1582,12 @@ mod message_button_tests {
         .is_ok());
     }
 
-    // --- Wire-format positional-encoding invariants ---
-    // `build_envelope` uses `rmp_serde::to_vec` (array form), so field COUNT
-    // and ORDER on ChatMessage/ChatEdit are load-bearing wire contracts, not
-    // implementation details. These pin both against silent regression.
-
-    #[test]
-    fn chat_message_always_encodes_eleven_positional_slots() {
-        let bytes = rmp_serde::to_vec(&plaintext_chat()).unwrap();
-        // msgpack fixarray header for 11 elements is 0x9b (0x90 + 11).
-        assert_eq!(bytes[0], 0x9b, "ChatMessage must encode as an 11-element array");
-    }
-
-    #[test]
-    fn chat_edit_always_encodes_eleven_positional_slots() {
-        let bytes = rmp_serde::to_vec(&chat_edit([1u8; 32])).unwrap();
-        assert_eq!(bytes[0], 0x9b, "ChatEdit must encode as an 11-element array");
-    }
-
-    // The two element-COUNT tests above catch a field being added or
-    // removed, but are blind to a REORDER — round-trip tests are too, since
-    // Rust deserializes its own serialization correctly regardless of field
-    // order. A `ChatMessage`/`ChatEdit` reorder (e.g. swapping `buttons` and
-    // `attachments`, both `Vec`-shaped) would pass every other test in this
-    // module while silently corrupting the wire format against l2-node.
-    //
-    // Fix: serialize the SAME values as an explicit tuple in l2-node's
-    // documented field order (each position commented with the
-    // `ChatMessagePayload`/`EditPayload` field it stands for) and assert
-    // byte-IDENTICAL output against the struct. A tuple serializes to the
-    // identical msgpack positional-array shape a struct does, so this fails
-    // the instant the struct's field order diverges from the tuple's —
-    // whether or not the count or types still happen to line up.
-
-    #[test]
-    #[allow(clippy::type_complexity)] // deliberately spelled out, field-by-field, with an
-    // inline comment naming each ChatMessagePayload field — a type alias would hide exactly
-    // the thing this test exists to make legible to a reviewer diffing it against l2-node.
-    fn chat_message_field_order_matches_l2_node_exactly() {
-        let m = ChatMessage {
-            channel_id: 99,
-            content: "hi".into(),
-            content_rating: ContentRating::Teen, // non-default, so a swap with any other field is visible
-            reply_to: Some([2u8; 32]),
-            mentions: vec!["klv1a".into()],
-            attachments: vec![],
-            enc_content: None,
-            enc_nonce: None,
-            key_epoch: None,
-            buttons: vec![row(vec![button("L", "/c")])],
-            via_button: true,
-        };
-        let expected: (
-            u64,                    // channel_id
-            String,                 // content
-            ContentRating,          // content_rating
-            Option<[u8; 32]>,       // reply_to
-            Vec<String>,            // mentions
-            Vec<Attachment>,        // attachments
-            Option<Vec<u8>>,        // enc_content
-            Option<[u8; 24]>,       // enc_nonce
-            Option<u64>,            // key_epoch
-            Vec<ButtonRow>,         // buttons
-            bool,                   // via_button
-        ) = (
-            99,
-            "hi".into(),
-            ContentRating::Teen,
-            Some([2u8; 32]),
-            vec!["klv1a".into()],
-            vec![],
-            None,
-            None,
-            None,
-            vec![row(vec![button("L", "/c")])],
-            true,
-        );
-        assert_eq!(rmp_serde::to_vec(&m).unwrap(), rmp_serde::to_vec(&expected).unwrap());
-    }
-
-    #[test]
-    #[allow(clippy::type_complexity)] // see chat_message_field_order_matches_l2_node_exactly
-    fn chat_edit_field_order_matches_l2_node_exactly() {
-        let e = ChatEdit {
-            target_id: [3u8; 32],
-            channel_id: Some(7),
-            content: "edited".into(),
-            edited_at: 12345,
-            title: None,
-            tags: None,
-            attachments: None,
-            buttons: Some(vec![row(vec![button("L", "/c")])]),
-            enc_content: None,
-            enc_nonce: None,
-            key_epoch: None,
-        };
-        let expected: (
-            [u8; 32],                    // target_id
-            Option<u64>,                 // channel_id
-            String,                      // content
-            u64,                         // edited_at
-            Option<String>,              // title
-            Option<Vec<String>>,         // tags
-            Option<Vec<Attachment>>,     // attachments
-            Option<Vec<ButtonRow>>,      // buttons
-            Option<Vec<u8>>,             // enc_content
-            Option<[u8; 24]>,            // enc_nonce
-            Option<u64>,                 // key_epoch
-        ) = (
-            [3u8; 32],
-            Some(7),
-            "edited".into(),
-            12345,
-            None,
-            None,
-            None,
-            Some(vec![row(vec![button("L", "/c")])]),
-            None,
-            None,
-            None,
-        );
-        assert_eq!(rmp_serde::to_vec(&e).unwrap(), rmp_serde::to_vec(&expected).unwrap());
-    }
-
     #[test]
     fn buttons_and_via_button_round_trip_through_the_wire() {
         let mut m = plaintext_chat();
         m.via_button = true;
         m.buttons = vec![row(vec![button("1h", "/c BTC 1h")])];
-        let bytes = rmp_serde::to_vec(&m).unwrap();
+        let bytes = encode_payload(&m).unwrap();
         let decoded: ChatMessage = rmp_serde::from_slice(&bytes).unwrap();
         assert!(decoded.via_button);
         assert_eq!(decoded.buttons[0].buttons[0].command, "/c BTC 1h");
@@ -1736,7 +1598,7 @@ mod message_button_tests {
         // None = unchanged, Some([]) = explicit clear — collapsing these would
         // make clearing a button row impossible or make every edit wipe it.
         let round = |e: &ChatEdit| -> ChatEdit {
-            let bytes = rmp_serde::to_vec(e).unwrap();
+            let bytes = encode_payload(e).unwrap();
             rmp_serde::from_slice(&bytes).unwrap()
         };
 

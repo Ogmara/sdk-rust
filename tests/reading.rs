@@ -38,7 +38,7 @@ fn post() -> NewsPost {
 
 #[test]
 fn a_news_list_is_readable_down_to_the_post() {
-    // JavaScript clients send the payload as a map, this SDK as an array.
+    // This SDK up to 0.20.0 sent the payload as an array.
     for payload in [rmp_serde::to_vec_named(&post()).unwrap(), rmp_serde::to_vec(&post()).unwrap()] {
         let answer = json!({
             "posts": [with(envelope("NewsPost", json!(payload)), json!({

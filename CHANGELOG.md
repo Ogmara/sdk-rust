@@ -5,6 +5,28 @@ All notable changes to the Ogmara Rust SDK will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.20.1] - 2026-12-28
+
+**Upgrade from 0.20.0:** its messages are accepted by the node but shown empty in
+all apps. Already sent ones stay empty: delete them in an app (needs a wallet
+registered on-chain) and post again. Do not resend envelopes that were built and
+stored with 0.20.0; build them anew.
+
+### Fixed
+
+- News posts, chat messages, edits, reactions, reposts, follows, mutes and
+  profile updates were sent as a list of values without field names. The node
+  reads both forms, the web, desktop and mobile apps only named fields.
+- Message IDs inside a payload (`reply_to`, `target_id`, `original_id`) are sent
+  as raw bytes, like sdk-js does. The mobile app ignored a reply's target
+  otherwise.
+
+### Added
+
+- `encode_payload`, which encodes every payload `OgmaraClient` builds.
+- A payload without field names is refused before signing, also one given to
+  `send_dm`.
+
 ## [0.20.0] - 2026-12-27
 
 News posting, media, and nodes found through the smart contract. **Upgrade in any case:** no earlier version

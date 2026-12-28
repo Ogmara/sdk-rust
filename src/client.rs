@@ -871,7 +871,7 @@ impl OgmaraClient {
     pub async fn build_news_post(&self, post: &NewsPost) -> Result<SignedEnvelope, SdkError> {
         let signer = self.signer.as_ref().ok_or(SdkError::AuthRequired)?;
         validate_news_post(post).map_err(SdkError::InvalidInput)?;
-        let payload = rmp_serde::to_vec(post).map_err(|e| SdkError::MsgPack(e.to_string()))?;
+        let payload = encode_payload(post)?;
         self.sign_raw_envelope(signer, MessageType::NEWS_POST, &payload).await
     }
 
@@ -1003,8 +1003,9 @@ impl OgmaraClient {
     /// POST /api/v1/dm/{address} — send an encrypted DM.
     ///
     /// `encrypted_payload` is the complete MessagePack `DirectMessagePayload`
-    /// (protocol §3.4: `recipient`, `conversation_id`, `content`, `nonce`,
-    /// `key_epoch`, `reply_to`, `attachments`), not just the ciphertext. This
+    /// with field names (protocol §3.4: `recipient`, `conversation_id`, `content`,
+    /// `nonce`, `key_epoch`, `reply_to`, `attachments`), not just the ciphertext.
+    /// Byte fields are MessagePack `bin`; see [`encode_payload`] for the names. This
     /// SDK signs and sends it, but has no helper to build it: the caller manages
     /// the conversation key and seals `content` with XChaCha20-Poly1305 (§8.2).
     pub async fn send_dm(
@@ -1057,13 +1058,6 @@ impl OgmaraClient {
     ///
     /// Every field is optional and **absent means UNCHANGED, never "clear"** —
     /// so updating a display name cannot wipe a bot's command list.
-    ///
-    /// NOTE ON ENCODING: `build_envelope` uses `rmp_serde::to_vec`, which is the
-    /// ARRAY (positional) form, so `ProfileUpdatePayload`'s field order must
-    /// match `l2-node/src/messages/types.rs` EXACTLY — display_name, avatar_cid,
-    /// bio, bot. Reordering silently maps values onto the wrong fields. `bot` is
-    /// last because the node declares it last with `#[serde(default)]`, which is
-    /// what lets a pre-bot node still decode a 3-element payload.
     pub async fn update_profile(
         &self,
         display_name: Option<&str>,
@@ -1528,8 +1522,7 @@ impl OgmaraClient {
         msg_type: u8,
         payload: &T,
     ) -> Result<Vec<u8>, SdkError> {
-        let payload_bytes =
-            rmp_serde::to_vec(payload).map_err(|e| SdkError::MsgPack(e.to_string()))?;
+        let payload_bytes = encode_payload(payload)?;
         self.build_raw_envelope(signer, msg_type, &payload_bytes).await
     }
 
@@ -1554,6 +1547,10 @@ impl OgmaraClient {
         msg_type: u8,
         payload_bytes: &[u8],
     ) -> Result<SignedEnvelope, SdkError> {
+        // A MessagePack map. The apps show nothing for fields without names.
+        if !matches!(payload_bytes.first(), Some(0x80..=0x8f | 0xde | 0xdf)) {
+            return Err(SdkError::InvalidInput("payload must be MessagePack with field names".into()));
+        }
         let timestamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
@@ -1811,8 +1808,7 @@ mod press_button_tests {
         assert!(payload.via_button, "a press MUST set via_button: true");
         assert!(payload.buttons.is_empty());
         // The three encryption placeholders stay None — see ChatMessage's
-        // doc comment on why this is load-bearing for the positional wire
-        // encoding, not just tidiness.
+        // doc comment.
         assert!(payload.enc_content.is_none());
         assert!(payload.enc_nonce.is_none());
         assert!(payload.key_epoch.is_none());
