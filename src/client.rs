@@ -1,7 +1,9 @@
 //! HTTP client for one L2 node.
 //!
 //! [`OgmaraClient::connect`] picks a node from the smart contract. The client
-//! then stays with it: to switch after a failure, connect again.
+//! then stays with it; [`OgmaraClient::switch_node`] moves to another one.
+//!
+//! Channels, posts and account functions are in their own modules.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -98,19 +100,22 @@ struct AuthAttempt {
     address: String,
     timestamp: String,
     nonce: String,
-    dm_sync_timestamp: String,
-    dm_sync_signature: HeaderValue,
+    dm_sync: Option<(String, HeaderValue)>,
 }
 
 impl AuthAttempt {
     fn apply(&self, builder: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
-        builder
+        let builder = builder
             .header("x-ogmara-auth", &self.auth)
             .header("x-ogmara-address", &self.address)
             .header("x-ogmara-timestamp", &self.timestamp)
-            .header("x-ogmara-nonce", &self.nonce)
-            .header("x-ogmara-dmsync-auth-timestamp", &self.dm_sync_timestamp)
-            .header("x-ogmara-dmsync-auth", &self.dm_sync_signature)
+            .header("x-ogmara-nonce", &self.nonce);
+        match &self.dm_sync {
+            Some((timestamp, signature)) => builder
+                .header("x-ogmara-dmsync-auth-timestamp", timestamp)
+                .header("x-ogmara-dmsync-auth", signature),
+            None => builder,
+        }
     }
 }
 
@@ -211,13 +216,52 @@ impl OgmaraClient {
         if config.expected_network.is_none() {
             return Err(network_required());
         }
-        let search = Self::connect_unbounded(config, registry);
+        Self::in_time(Self::connect_unbounded(config, registry, None)).await
+    }
+
+    async fn in_time(search: impl std::future::Future<Output = Result<Self, SdkError>>) -> Result<Self, SdkError> {
         tokio::time::timeout(MAX_CONNECT_TIME, search)
             .await
             .map_err(|_| SdkError::NodeUnreachable("no node found in time".into()))?
     }
 
-    async fn connect_unbounded(config: ClientConfig, registry: &Registry) -> Result<Self, SdkError> {
+    /// A client for another registered node of the same network, with the same
+    /// signer and settings, for when this client's node fails. This client stays
+    /// as it is.
+    ///
+    /// An envelope whose sending failed can be sent through the new client within 5
+    /// minutes after signing: its signature is not tied to a node and its ID stays
+    /// the same, so it cannot appear twice. The new node may not have the latest
+    /// messages yet. Open the live connection anew with [`Self::subscribe`]. Only
+    /// this client's node is left out, so switching twice can lead back to the first
+    /// one.
+    ///
+    /// With a device key, check [`Self::list_devices`] first: if it is empty, the new
+    /// node does not know the link yet, and messages would not belong to the wallet.
+    ///
+    /// Fails like [`Self::connect`], also if there is no other node.
+    pub async fn switch_node(&self) -> Result<Self, SdkError> {
+        let network = self.config.expected_network.as_deref().ok_or_else(network_required)?;
+        self.switch_node_with_registry(&Registry::for_network(network)?).await
+    }
+
+    /// [`Self::switch_node`] with another RPC server or contract.
+    pub async fn switch_node_with_registry(&self, registry: &Registry) -> Result<Self, SdkError> {
+        if self.config.expected_network.is_none() {
+            return Err(network_required());
+        }
+        let config = ClientConfig { node_url: String::new(), expected_node_id: None, ..self.config.clone() };
+        let mut client = Self::in_time(Self::connect_unbounded(config, registry, Some(&self.config))).await?;
+        client.signer = self.signer.clone();
+        Ok(client)
+    }
+
+    /// `avoid`: the node not to choose, by ID and by address.
+    async fn connect_unbounded(
+        config: ClientConfig,
+        registry: &Registry,
+        avoid: Option<&ClientConfig>,
+    ) -> Result<Self, SdkError> {
         if config.node_url.trim().is_empty() {
             let (nodes, failed) = registry.read().await?;
             let week_ago = std::time::SystemTime::now()
@@ -230,6 +274,9 @@ impl OgmaraClient {
             let (recent, older): (Vec<_>, Vec<_>) = nodes
                 .into_iter()
                 .filter(|n| wanted.as_ref().is_none_or(|id| *id == n.node_id))
+                .filter(|n| avoid.is_none_or(|a| {
+                    a.expected_node_id.as_ref() != Some(&n.node_id) && n.endpoint.as_ref() != Some(&a.node_url)
+                }))
                 .partition(|n| n.last_anchor_at == 0 || n.last_anchor_at >= week_ago);
             for group in [recent, older] {
                 let candidates = group.into_iter().filter_map(|n| Some((n.endpoint?, n.node_id))).collect();
@@ -327,9 +374,10 @@ impl OgmaraClient {
         crate::ws::connect(&self.config, signer, channels).await
     }
 
-    /// Get the signer's address (if configured).
+    /// The wallet this client acts for (if a signer is configured). Compare it with
+    /// `Envelope::author` to recognise your own messages, also with a device key.
     pub fn address(&self) -> Option<&str> {
-        self.signer.as_ref().map(|s| s.address())
+        self.signer.as_ref().map(|s| s.wallet_address())
     }
 
     // --- Public endpoints ---
@@ -345,6 +393,9 @@ impl OgmaraClient {
     }
 
     /// GET /api/v1/channels
+    ///
+    /// Nodes ignore `page` so far and return the first `limit` (at most 100)
+    /// channels.
     pub async fn list_channels(
         &self,
         page: u32,
@@ -420,6 +471,9 @@ impl OgmaraClient {
     }
 
     /// GET /api/v1/news
+    ///
+    /// Nodes ignore `page`: this always returns the newest `limit` posts. Use
+    /// [`Self::query_news`] for older ones and for tags.
     pub async fn list_news(
         &self,
         page: u32,
@@ -750,8 +804,9 @@ impl OgmaraClient {
     /// carry: attachments (see [`Self::upload_media`]), a reply, mentions and
     /// buttons. `mentions` is sent as given, not taken from `content`.
     ///
-    /// Not for private channels: their messages must be encrypted, which this
-    /// SDK cannot do yet.
+    /// Not for private and other encrypted channels
+    /// (`Channel::encryption_enabled`): this SDK cannot encrypt messages yet, and
+    /// the node refuses plain ones there.
     pub async fn send_chat_message(&self, message: &ChatMessage) -> Result<serde_json::Value, SdkError> {
         let signer = self.signer.as_ref().ok_or(SdkError::AuthRequired)?;
         validate_buttons(&message.buttons).map_err(SdkError::InvalidInput)?;
@@ -1135,6 +1190,7 @@ impl OgmaraClient {
         remove: bool,
     ) -> Result<serde_json::Value, SdkError> {
         let signer = self.signer.as_ref().ok_or(SdkError::AuthRequired)?;
+        crate::posts::validate_emoji(emoji).map_err(SdkError::InvalidInput)?;
         let payload = ReactionPayload {
             target_id: *msg_id,
             channel_id: None,
@@ -1171,9 +1227,7 @@ impl OgmaraClient {
     }
 
     /// POST /api/v1/channels/:channel_id/mute/:address — mute a user in a
-    /// channel (moderator action). First moderation-action client support in
-    /// sdk-rust — ban/kick/unban remain unimplemented here, a separate
-    /// pre-existing gap not addressed by this fix (audit W30).
+    /// channel (moderator action). `duration_secs` 0 means permanent.
     pub async fn mute_user(
         &self,
         channel_id: u64,
@@ -1257,7 +1311,7 @@ impl OgmaraClient {
     /// Make a GET request to the node. Public reads; goes through the
     /// PoW-aware sender (audit 2026-06-07 W4) since unknown wallets can be
     /// challenged even on reads when a signer is attached.
-    async fn get<T: serde::de::DeserializeOwned + 'static>(&self, path: &str) -> Result<T, SdkError> {
+    pub(crate) async fn get<T: serde::de::DeserializeOwned + 'static>(&self, path: &str) -> Result<T, SdkError> {
         let url = format!("{}{}", self.config.node_url, path);
         self.send(|| self.http.get(&url)).await
     }
@@ -1294,7 +1348,7 @@ impl OgmaraClient {
     }
 
     /// The node identity, from the cache if possible.
-    async fn node_binding(&self) -> Result<Arc<NodeBinding>, SdkError> {
+    pub(crate) async fn node_binding(&self) -> Result<Arc<NodeBinding>, SdkError> {
         let cached = self.binding.lock().unwrap_or_else(|p| p.into_inner()).clone();
         match cached {
             Some(binding) => Ok(binding),
@@ -1328,14 +1382,18 @@ impl OgmaraClient {
             Ok::<_, SdkError>(value)
         };
         let (auth, address, timestamp, nonce) = signer.sign_request(&b.network, &b.node_id, method, path);
-        let (dm_sync_timestamp, dm_sync_signature) = signer.dm_sync_claim(&b.network, &b.node_id);
+        let dm_sync = if signer.is_device() {
+            None
+        } else {
+            let (timestamp, signature) = signer.dm_sync_claim(&b.network, &b.node_id);
+            Some((timestamp, secret(signature)?))
+        };
         Ok(AuthAttempt {
             auth: secret(auth)?,
             address,
             timestamp,
             nonce,
-            dm_sync_timestamp,
-            dm_sync_signature: secret(dm_sync_signature)?,
+            dm_sync,
         })
     }
 
@@ -1372,6 +1430,59 @@ impl OgmaraClient {
         .await
     }
 
+    pub(crate) fn signer(&self) -> Result<&WalletSigner, SdkError> {
+        self.signer.as_ref().ok_or(SdkError::AuthRequired)
+    }
+
+    /// GET as the configured wallet.
+    pub(crate) async fn get_authenticated<T: serde::de::DeserializeOwned + 'static>(
+        &self,
+        path: &str,
+    ) -> Result<T, SdkError> {
+        self.send_authenticated(reqwest::Method::GET, path, |request| request).await
+    }
+
+    /// GET a plain text as the configured wallet.
+    pub(crate) async fn get_authenticated_text(&self, path: &str) -> Result<String, SdkError> {
+        let answer = self.request_authenticated(reqwest::Method::GET, path, |request| request).await?;
+        String::from_utf8(read_bounded_body(answer, MAX_RESPONSE_BODY).await?)
+            .map_err(|_| SdkError::Protocol("the answer is not a text".into()))
+    }
+
+    /// Sign `payload` into an envelope of type `msg_type` and send it.
+    pub(crate) async fn submit<T: serde::Serialize>(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        msg_type: u8,
+        payload: &T,
+    ) -> Result<serde_json::Value, SdkError> {
+        let envelope = self.build_envelope(self.signer()?, msg_type, payload).await?;
+        self.send_authenticated(method, path, |request| {
+            request.header("content-type", "application/octet-stream").body(envelope.clone())
+        })
+        .await
+    }
+
+    /// [`Self::submit`] to the general endpoint for messages.
+    pub(crate) async fn submit_message<T: serde::Serialize>(
+        &self,
+        msg_type: u8,
+        payload: &T,
+    ) -> Result<serde_json::Value, SdkError> {
+        self.submit(reqwest::Method::POST, "/api/v1/messages", msg_type, payload).await
+    }
+
+    /// Send a request signed by the configured wallet and read its JSON answer.
+    pub(crate) async fn send_authenticated<T: serde::de::DeserializeOwned + 'static>(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        build: impl Fn(reqwest::RequestBuilder) -> reqwest::RequestBuilder,
+    ) -> Result<T, SdkError> {
+        read_json(self.request_authenticated(method, path, build).await?).await
+    }
+
     /// Send a request signed by the configured wallet.
     ///
     /// A proof-of-work challenge leads to one more attempt once it is solved. A
@@ -1380,12 +1491,12 @@ impl OgmaraClient {
     /// Every attempt is signed anew: the node uses up the nonce even when it
     /// answers with a challenge, so the same headers would be refused as a
     /// replay. The signature covers `path` without its query.
-    async fn send_authenticated<T: serde::de::DeserializeOwned + 'static>(
+    async fn request_authenticated(
         &self,
         method: reqwest::Method,
         path: &str,
         build: impl Fn(reqwest::RequestBuilder) -> reqwest::RequestBuilder,
-    ) -> Result<T, SdkError> {
+    ) -> Result<reqwest::Response, SdkError> {
         let signer = self.signer.as_ref().ok_or(SdkError::AuthRequired)?;
         let url = format!("{}{}", self.config.node_url, path);
         let path = path.split('?').next().unwrap_or(path);
@@ -1418,7 +1529,7 @@ impl OgmaraClient {
         build: impl Fn() -> reqwest::RequestBuilder,
     ) -> Result<T, SdkError> {
         if let Some(answer) = self.try_send(build(), true).await? {
-            return Ok(answer);
+            return read_json(answer).await;
         }
         handle_response(build().send().await?).await
     }
@@ -1429,15 +1540,15 @@ impl OgmaraClient {
     ///
     /// The challenge is a 429 whose JSON body is `{ error: "pow_required",
     /// challenge, address }`.
-    async fn try_send<T: serde::de::DeserializeOwned + 'static>(
+    async fn try_send(
         &self,
         request: reqwest::RequestBuilder,
         may_solve: bool,
-    ) -> Result<Option<T>, SdkError> {
+    ) -> Result<Option<reqwest::Response>, SdkError> {
         let solved_before = self.pow_solved.load(Ordering::Acquire);
         let resp = request.send().await?;
         if !may_solve || resp.status().as_u16() != 429 {
-            return handle_response(resp).await.map(Some);
+            return check_status(resp).await.map(Some);
         }
 
         let body = read_small_body(resp).await;
@@ -1541,7 +1652,7 @@ impl OgmaraClient {
     /// Resolves (and caches, via `node_binding`) the target node's network
     /// first — the msg_id/signature are network-bound (audit 2026-08-16 C1),
     /// so this can no longer be a synchronous, network-agnostic call.
-    async fn sign_raw_envelope(
+    pub(crate) async fn sign_raw_envelope(
         &self,
         signer: &WalletSigner,
         msg_type: u8,
@@ -1615,7 +1726,7 @@ fn as_bytes<S: serde::Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, 
 /// Percent-encode a caller-supplied path segment, so that it cannot add segments
 /// or a query. `.` and `..` are still resolved by the URL parser; the signature
 /// then does not match and the node refuses the request.
-fn encode_path(s: &str) -> String {
+pub(crate) fn encode_path(s: &str) -> String {
     encode_query(s)
 }
 
@@ -1625,7 +1736,7 @@ fn encode_path(s: &str) -> String {
 /// fragment. Anything outside the unreserved set is percent-encoded.
 ///
 /// RFC 3986 unreserved: `ALPHA / DIGIT / "-" / "." / "_" / "~"`.
-fn encode_query(s: &str) -> String {
+pub(crate) fn encode_query(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for b in s.as_bytes() {
         let c = *b as char;
@@ -1727,15 +1838,24 @@ fn api_error(status: u16, body: &[u8]) -> SdkError {
     SdkError::Api { status, message: clean_text(&String::from_utf8_lossy(body)) }
 }
 
+/// Pass on a successful answer; turn any other into an error.
+async fn check_status(resp: reqwest::Response) -> Result<reqwest::Response, SdkError> {
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(api_error(status.as_u16(), &read_small_body(resp).await));
+    }
+    Ok(resp)
+}
+
 /// Check status and deserialize a (size-bounded) JSON response body.
 /// Used for the non-PoW paths (public reads, probes) where no retry applies.
 async fn handle_response<T: serde::de::DeserializeOwned + 'static>(
     resp: reqwest::Response,
 ) -> Result<T, SdkError> {
-    let status = resp.status();
-    if !status.is_success() {
-        return Err(api_error(status.as_u16(), &read_small_body(resp).await));
-    }
+    read_json(check_status(resp).await?).await
+}
+
+async fn read_json<T: serde::de::DeserializeOwned + 'static>(resp: reqwest::Response) -> Result<T, SdkError> {
     let answer = std::any::TypeId::of::<T>();
     let max = if answer == std::any::TypeId::of::<serde_json::Value>() {
         MAX_VALUE_BODY
@@ -1748,7 +1868,7 @@ async fn handle_response<T: serde::de::DeserializeOwned + 'static>(
 }
 
 /// Extract @klv1... addresses from message content for auto-mention detection.
-fn extract_mentions(content: &str) -> Vec<String> {
+pub(crate) fn extract_mentions(content: &str) -> Vec<String> {
     let mut mentions = Vec::new();
     for word in content.split_whitespace() {
         if let Some(addr) = word.strip_prefix('@') {

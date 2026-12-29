@@ -1,6 +1,6 @@
 [package]
 name = "ogmara-sdk"
-version = "0.20.1"
+version = "0.21.0"
 edition = "2021"
 authors = ["Ogmara Contributors"]
 license = "MIT"
@@ -69,5 +69,5 @@ zeroize = "1.8"
 
 [dev-dependencies]
 # Shows payloads as the apps see them, without the SDK's own types.
-rmpv = "1.3"
+rmpv = { version = "1.3", features = ["with-serde"] }
 tokio = { version = "1.54.1", features = ["full", "test-util"] }

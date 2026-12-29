@@ -50,6 +50,18 @@ pub struct Channel {
     /// field — `None` is treated identically to `Some(false)`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub threads_enabled: Option<bool>,
+    /// Messages must be encrypted, which this SDK cannot do yet: the node refuses
+    /// a text sent with it. Channels made in the apps are encrypted by default.
+    #[serde(default)]
+    pub encryption_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logo_cid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub banner_cid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub website_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tags: Option<Vec<String>>,
 }
 
 impl Channel {
@@ -158,11 +170,11 @@ pub fn encode_payload<T: Serialize>(payload: &T) -> Result<Vec<u8>, crate::SdkEr
 }
 
 /// Serde would write an array of numbers, which the mobile app ignores.
-fn id_as_bytes<S: serde::Serializer>(id: &[u8; 32], serializer: S) -> Result<S::Ok, S::Error> {
+pub(crate) fn id_as_bytes<S: serde::Serializer>(id: &[u8; 32], serializer: S) -> Result<S::Ok, S::Error> {
     serializer.serialize_bytes(id)
 }
 
-fn optional_id_as_bytes<S: serde::Serializer>(id: &Option<[u8; 32]>, serializer: S) -> Result<S::Ok, S::Error> {
+pub(crate) fn optional_id_as_bytes<S: serde::Serializer>(id: &Option<[u8; 32]>, serializer: S) -> Result<S::Ok, S::Error> {
     match id {
         Some(id) => serializer.serialize_bytes(id),
         None => serializer.serialize_none(),
@@ -255,7 +267,7 @@ pub struct ChatEdit {
 }
 
 /// Media attachment reference.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Attachment {
     pub cid: String,
     pub mime_type: String,
@@ -316,8 +328,19 @@ pub struct Paginated<T> {
 /// Messages response with pagination cursor.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MessagesResponse {
+    /// Oldest first.
     pub messages: Vec<Envelope>,
+    /// The page is full. Prefer the two exact flags below.
     pub has_more: bool,
+    /// There are older messages than the first one (l2-node 0.150.0+).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has_more_before: Option<bool>,
+    /// There are newer messages than the last one (l2-node 0.150.0+).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has_more_after: Option<bool>,
+    /// Only for `OgmaraClient::get_messages_around`, see there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_found: Option<bool>,
 }
 
 /// Channel list response.
@@ -331,9 +354,14 @@ pub struct ChannelsResponse {
 /// News list response.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NewsResponse {
+    /// Newest first. Contains comments and reposts too, see `Envelope::msg_type`.
     pub posts: Vec<Envelope>,
+    /// Number of posts in this answer, except for `OgmaraClient::get_user_posts`.
     pub total: u64,
     pub page: u32,
+    /// Another page probably exists.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has_more: Option<bool>,
 }
 
 // --- Social / Followers ---
@@ -626,6 +654,15 @@ pub enum WsEvent {
     Notification { mention: serde_json::Value },
     Presence { channel_id: String, online: Vec<String> },
     Error { code: u16, message: String },
+    /// Made by the SDK, not sent by the node: the connection was lost. The SDK
+    /// connects again to the same node for as long as it takes, unless `recv`
+    /// returns `None` next. For another node see `OgmaraClient::switch_node`.
+    #[serde(skip_deserializing)]
+    Disconnected { reason: String },
+    /// Made by the SDK: connected and logged in again. Events in between are lost,
+    /// so fetch what you need, for example with `get_channel_messages` and `after`.
+    #[serde(skip_deserializing)]
+    Reconnected,
 }
 
 // --- MessageType identifiers (protocol spec 3.2) ---
@@ -777,9 +814,7 @@ pub struct ReactionPayload {
     pub remove: bool,
 }
 
-/// Channel mute payload for sending. First mute/unmute support in sdk-rust
-/// (audit W30) — ban/kick/unban are a separate, larger pre-existing gap not
-/// addressed here.
+/// Channel mute payload for sending.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChannelMutePayload {
     pub channel_id: u64,
@@ -837,6 +872,8 @@ pub struct ModeratorPermissions {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChannelMember {
     pub address: String,
+    /// `creator` or `member`. Nodes do not show moderators here so far, but in the
+    /// `moderators` of `OgmaraClient::get_channel`.
     pub role: String,
     pub joined_at: u64,
     #[serde(skip_serializing_if = "Option::is_none")]

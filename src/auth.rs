@@ -63,23 +63,51 @@ fn dm_sync_claim_is_fresh(cached_ts: u64, now: u64) -> bool {
 pub struct WalletSigner {
     signing_key: SigningKey,
     address: String,
+    /// For a device key, the wallet it acts for.
+    wallet: Option<String>,
     /// Cached dm-sync backfill authorization claims (audit W5), keyed
     /// "{network}:{node_id}" so a signer reused against a different target
     /// node re-signs per-node rather than replaying a claim bound to a
-    /// stale one. sdk-rust has no device-delegation concept, so this signer
-    /// is always wallet-direct — unlike sdk-js's `WalletSigner`, no gating
-    /// is needed here.
+    /// stale one. Not used by a device signer: only the wallet itself can
+    /// authorize this.
     dm_sync_claims: std::sync::Mutex<std::collections::HashMap<String, (u64, String)>>,
+}
+
+impl Clone for WalletSigner {
+    fn clone(&self) -> Self {
+        Self {
+            signing_key: self.signing_key.clone(),
+            address: self.address.clone(),
+            wallet: self.wallet.clone(),
+            dm_sync_claims: Default::default(),
+        }
+    }
 }
 
 impl WalletSigner {
     /// Create a signer from a raw Ed25519 private key (32 bytes).
     pub fn from_private_key(private_key: &[u8; 32]) -> Result<Self, SdkError> {
+        Self::new(private_key, None)
+    }
+
+    /// Create a signer for a device key, which acts for `wallet` (`klv1...`) without
+    /// knowing the wallet's key. Its own address starts with `ogd1`.
+    ///
+    /// Link it first with [`crate::OgmaraClient::register_device`]. Until then
+    /// what it signs belongs to the device address, not to the wallet.
+    pub fn from_device_key(private_key: &[u8; 32], wallet: &str) -> Result<Self, SdkError> {
+        address_to_public_key(wallet, false)?;
+        Self::new(private_key, Some(wallet.to_string()))
+    }
+
+    fn new(private_key: &[u8; 32], wallet: Option<String>) -> Result<Self, SdkError> {
         let signing_key = SigningKey::from_bytes(private_key);
-        let address = pubkey_to_address(&signing_key.verifying_key())?;
+        let hrp = if wallet.is_some() { "ogd" } else { "klv" };
+        let address = encode_address(hrp, &signing_key.verifying_key())?;
         Ok(Self {
             signing_key,
             address,
+            wallet,
             dm_sync_claims: std::sync::Mutex::new(std::collections::HashMap::new()),
         })
     }
@@ -93,9 +121,26 @@ impl WalletSigner {
         Self::from_private_key(&key)
     }
 
-    /// Get the signer's Klever address.
+    /// Get the address that signs: the wallet's (`klv1`), or for a device key the
+    /// device's own (`ogd1`).
     pub fn address(&self) -> &str {
         &self.address
+    }
+
+    /// The wallet this signer acts for. Nodes show it as the author, also of what
+    /// a linked device signs.
+    pub fn wallet_address(&self) -> &str {
+        self.wallet.as_deref().unwrap_or(&self.address)
+    }
+
+    /// Whether this is a device key, see [`Self::from_device_key`].
+    pub fn is_device(&self) -> bool {
+        self.wallet.is_some()
+    }
+
+    /// Sign in the Klever message format.
+    pub(crate) fn sign_message(&self, message: &[u8]) -> [u8; 64] {
+        sign_klever_message(&self.signing_key, message).to_bytes()
     }
 
     /// Get the signer's public key.
@@ -143,7 +188,8 @@ impl WalletSigner {
     /// node_id)` pair and reused while fresh; re-signed once the cache
     /// entry exceeds `DM_SYNC_CLAIM_TTL_MS` (see `dm_sync_claim_is_fresh`)
     /// so it never silently outlives the server's 5-minute freshness
-    /// window. Returns `(timestamp_ms_str, signature_b64)`.
+    /// window. Returns `(timestamp_ms_str, signature_b64)`. Nodes ignore one that
+    /// is signed by a device key.
     pub fn dm_sync_claim(&self, network: &str, node_id: &str) -> (String, String) {
         let key = format!("{}:{}", network, node_id);
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
@@ -234,16 +280,50 @@ fn keccak256(data: &[u8]) -> [u8; 32] {
     Keccak256::digest(data).into()
 }
 
-/// Derive a Klever address (klv1...) from an Ed25519 public key.
-fn pubkey_to_address(pubkey: &VerifyingKey) -> Result<String, SdkError> {
-    let hrp = bech32::Hrp::parse("klv").expect("valid hrp");
+/// The address of an Ed25519 public key: `klv1...` for a wallet, `ogd1...` for a
+/// device.
+fn encode_address(hrp: &str, pubkey: &VerifyingKey) -> Result<String, SdkError> {
+    let hrp = bech32::Hrp::parse(hrp).expect("valid hrp");
     bech32::encode::<bech32::Bech32>(hrp, pubkey.as_bytes())
         .map_err(|e| SdkError::InvalidKey(format!("bech32 error: {}", e)))
+}
+
+/// The public key inside a wallet address, or inside a device address if
+/// `devices` allows it.
+pub(crate) fn address_to_public_key(address: &str, devices: bool) -> Result<[u8; 32], SdkError> {
+    let invalid = || SdkError::InvalidInput("malformed address".into());
+    // The checksum catches a mistyped address. Nodes use lowercase only.
+    let decoded = bech32::primitives::decode::CheckedHrpstring::new::<bech32::Bech32>(address);
+    let decoded = decoded.map_err(|_| invalid())?;
+    let hrp = decoded.hrp().to_string();
+    if !(hrp == "klv" || devices && hrp == "ogd") || address.bytes().any(|b| b.is_ascii_uppercase()) {
+        return Err(invalid());
+    }
+    decoded.byte_iter().collect::<Vec<u8>>().try_into().map_err(|_| invalid())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_device_address_contains_the_public_key() {
+        let wallet = WalletSigner::from_private_key(&[7; 32]).unwrap();
+        let device = WalletSigner::from_device_key(&[7; 32], wallet.address()).unwrap();
+        assert_eq!(device.wallet_address(), wallet.address());
+        assert!(WalletSigner::from_device_key(&[7; 32], device.address()).is_err());
+        assert!(device.is_device() && device.address().starts_with("ogd1"));
+        assert_eq!(device.clone().address(), device.address());
+        let key = device.public_key().to_bytes();
+        assert_eq!(address_to_public_key(device.address(), true).unwrap(), key);
+        assert_eq!(address_to_public_key(wallet.address(), false).unwrap(), key);
+        assert!(address_to_public_key(device.address(), false).is_err());
+        let mut typo = wallet.address().to_string();
+        typo.replace_range(10..11, if &typo[10..11] == "q" { "p" } else { "q" });
+        for bad in [typo, wallet.address().to_uppercase(), "klv1".into(), String::new()] {
+            assert!(address_to_public_key(&bad, true).is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn test_signer_from_random_key() {

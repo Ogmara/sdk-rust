@@ -63,7 +63,8 @@
 //! // The client needs a signer.
 //! let mut sub = client.subscribe(vec!["1".into(), "2".into()]).await?; // channel IDs
 //!
-//! // Receive events
+//! // Receive events. Reconnects by itself; after `WsEvent::Reconnected` fetch
+//! // what was missed.
 //! while let Some(event) = sub.recv().await {
 //!     println!("Event: {:?}", event);
 //! }
@@ -71,7 +72,9 @@
 //! # }
 //! ```
 
+pub mod account;
 pub mod auth;
+pub mod channels;
 pub mod client;
 pub mod commands;
 pub mod crypto;
@@ -80,6 +83,7 @@ pub mod encryption;
 pub mod error;
 pub mod media;
 pub mod news;
+pub mod posts;
 pub mod pow;
 pub mod pq;
 pub mod types;
@@ -87,6 +91,9 @@ pub mod ws;
 pub mod xwing;
 
 // Re-export main types for convenience
+pub use account::*;
+pub use channels::*;
+pub use posts::*;
 pub use auth::WalletSigner;
 pub use client::{ClientConfig, OgmaraClient};
 pub use crypto::{

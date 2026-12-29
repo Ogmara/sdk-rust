@@ -5,6 +5,61 @@ All notable changes to the Ogmara Rust SDK will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.21.0] - 2026-12-29
+
+Everything the node offers except encryption: channels, moderation, comments,
+notifications, devices and more. The live connection now repairs itself.
+
+### Added
+
+- **News:** `comment_on_news` and `build_news_comment` with `NewsComment`,
+  `edit_news` with `NewsEdit`, `delete_news`, `query_news` with `NewsQuery` (tags
+  and pages), `get_hot_topics`, `get_user_posts`.
+- **Chat:** `delete_message`, `react_to_message`, `get_messages_around`.
+- **Channels:** `get_channel_by_slug`, `create_channel`, `update_channel`,
+  `join_channel`, `leave_channel`, `delete_channel`. The smart contract call that
+  creates a channel is not included.
+- **Moderation:** `add_moderator`, `remove_moderator`, `kick_user`, `ban_user`,
+  `unban_user`, `get_channel_bans`, `pin_message`, `unpin_message`.
+- **Reports:** `report_message`, `report_user`, `counter_vote`, `get_reports`,
+  `get_user_reputation`.
+- **Account:** `get_notifications`, `get_unread_counts`, `mark_channel_read`,
+  `get_settings`, `save_settings`, `export_account`, `request_deletion`,
+  `request_account_deletion`, `get_registration_info`.
+- **Devices:** `register_device`, `list_devices`, `revoke_device`, and
+  `WalletSigner::from_device_key`: a program can act for a wallet without having
+  the wallet's key. `WalletSigner::wallet_address` is the wallet in both cases,
+  and `OgmaraClient::address` returns it.
+- `OgmaraClient::switch_node` returns a client for another registered node.
+- `WalletSigner` can be cloned.
+- `Channel` has `encryption_enabled`, `logo_cid`, `banner_cid`, `website_url` and
+  `tags`; `MessagesResponse` has `has_more_before`, `has_more_after` and
+  `target_found`; `NewsResponse` has `has_more`. Code that builds these as
+  literals must add them.
+
+### Changed
+
+- **The live connection reconnects by itself** and reports it with the new events
+  `WsEvent::Disconnected` and `WsEvent::Reconnected`. `recv` returned `None` when
+  the connection was lost; now it does so only after `close`, if the node
+  keeps refusing the login for about three minutes, or if another node answers at
+  the address. After
+  `Reconnected`, fetch what was missed.
+- **Check a loop that moves to another node when `recv` returns `None`:** the SDK
+  keeps trying the same node, so `None` no longer comes when it is down. Act on
+  `Disconnected` instead, see "WebSocket Subscriptions" in the README.
+- `subscribe` and `ws::connect` wait until the node has accepted the login and
+  return an error if it refuses. That used to arrive as an event.
+- It sends a ping every 30 seconds, which finds dead connections and keeps quiet
+  ones open.
+- `react_to_news` refuses an invalid emoji before sending.
+
+### Security
+
+- Events waiting for a slow caller are limited to about 64 MB, and notifications
+  above 64 KB are ignored. A hostile node could make a program use gigabytes; now
+  it reaches about 170 MB.
+
 ## [0.20.1] - 2026-12-28
 
 **Upgrade from 0.20.0:** its messages are accepted by the node but shown empty in

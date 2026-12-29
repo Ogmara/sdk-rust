@@ -1,0 +1,147 @@
+{
+ "NewsComment": {
+  "post_id": "hex:0101010101010101010101010101010101010101010101010101010101010101",
+  "content": "hi @klv1af9xcclzn3fq40h42pa3xtk9lx25wa4wh6l8hyjzrm4xj9zx6gkq28kpx5",
+  "reply_to": "hex:0202020202020202020202020202020202020202020202020202020202020202",
+  "mentions": [
+   "klv1af9xcclzn3fq40h42pa3xtk9lx25wa4wh6l8hyjzrm4xj9zx6gkq28kpx5"
+  ],
+  "attachments": [
+   {
+    "cid": "bafy",
+    "mime_type": "image/png",
+    "size_bytes": 3,
+    "filename": "a.png",
+    "thumbnail_cid": null
+   }
+  ]
+ },
+ "NewsEdit": {
+  "target_id": "hex:0101010101010101010101010101010101010101010101010101010101010101",
+  "content": "new",
+  "edited_at": 1798531029709,
+  "title": "t",
+  "attachments": [
+   {
+    "cid": "bafy",
+    "mime_type": "image/png",
+    "size_bytes": 3,
+    "filename": "a.png",
+    "thumbnail_cid": null
+   }
+  ]
+ },
+ "NewsDelete": {
+  "target_id": "hex:0101010101010101010101010101010101010101010101010101010101010101"
+ },
+ "ChatDelete": {
+  "target_id": "hex:0101010101010101010101010101010101010101010101010101010101010101",
+  "channel_id": 7
+ },
+ "ChatReaction": {
+  "target_id": "hex:0101010101010101010101010101010101010101010101010101010101010101",
+  "channel_id": 7,
+  "emoji": "👍",
+  "remove": true
+ },
+ "ChannelCreate": {
+  "channel_id": 7,
+  "slug": "my-channel",
+  "channel_type": 1,
+  "display_name": "N",
+  "description": "D",
+  "content_rating": 0,
+  "moderation": {
+   "admins": [],
+   "rules": null
+  },
+  "encryption_enabled": false,
+  "history_visibility": null,
+  "id_derivation_ts": null
+ },
+ "ChannelUpdate": {
+  "channel_id": 7,
+  "display_name": null,
+  "description": "D",
+  "content_rating": null,
+  "moderation": null,
+  "logo_cid": "bafy",
+  "banner_cid": null,
+  "website_url": null,
+  "tags": [
+   "a"
+  ],
+  "channel_type": 0,
+  "threads_enabled": true
+ },
+ "ChannelJoin": {
+  "channel_id": 7
+ },
+ "ChannelLeave": {
+  "channel_id": 7
+ },
+ "ChannelDelete": {
+  "channel_id": 7
+ },
+ "ChannelAddModerator": {
+  "channel_id": 7,
+  "target_user": "klv1af9xcclzn3fq40h42pa3xtk9lx25wa4wh6l8hyjzrm4xj9zx6gkq28kpx5",
+  "permissions": {
+   "can_mute": true,
+   "can_kick": false,
+   "can_ban": true,
+   "can_pin": false,
+   "can_edit_info": true,
+   "can_delete_msgs": false
+  }
+ },
+ "ChannelRemoveModerator": {
+  "channel_id": 7,
+  "target_user": "klv1af9xcclzn3fq40h42pa3xtk9lx25wa4wh6l8hyjzrm4xj9zx6gkq28kpx5"
+ },
+ "ChannelKick": {
+  "channel_id": 7,
+  "target_user": "klv1af9xcclzn3fq40h42pa3xtk9lx25wa4wh6l8hyjzrm4xj9zx6gkq28kpx5",
+  "reason": "why"
+ },
+ "ChannelBan": {
+  "channel_id": 7,
+  "target_user": "klv1af9xcclzn3fq40h42pa3xtk9lx25wa4wh6l8hyjzrm4xj9zx6gkq28kpx5",
+  "reason": "why",
+  "duration_secs": 60
+ },
+ "ChannelUnban": {
+  "channel_id": 7,
+  "target_user": "klv1af9xcclzn3fq40h42pa3xtk9lx25wa4wh6l8hyjzrm4xj9zx6gkq28kpx5"
+ },
+ "ChannelPinMessage": {
+  "channel_id": 7,
+  "msg_id": "hex:0101010101010101010101010101010101010101010101010101010101010101"
+ },
+ "ChannelUnpinMessage": {
+  "channel_id": 7,
+  "msg_id": "hex:0101010101010101010101010101010101010101010101010101010101010101"
+ },
+ "Report": {
+  "target_type": "Message",
+  "target_id": "hex:0101010101010101010101010101010101010101010101010101010101010101",
+  "reason": "IllegalContent",
+  "details": "d"
+ },
+ "CounterVote": {
+  "target_id": "hex:0101010101010101010101010101010101010101010101010101010101010101"
+ },
+ "DeletionRequest": {
+  "delete_type": "SingleMessage",
+  "target_id": "hex:0101010101010101010101010101010101010101010101010101010101010101"
+ },
+ "DeviceRevocation": {
+  "device_pub_key": "ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c"
+ },
+ "SettingsSync": {
+  "encrypted_settings": "hex:010203",
+  "nonce": "hex:040404040404040404040404",
+  "key_epoch": 5,
+  "updated_at": 1700000000000
+ }
+}

@@ -4,8 +4,8 @@ Client library for the [Ogmara](https://ogmara.org) decentralized chat and news 
 
 ## Features
 
-- REST API client for the common L2 node endpoints (see "Not Included")
-- WebSocket client for real-time subscriptions (channels, DMs, notifications)
+- News, comments, chat, reactions, channels, moderation, notifications, devices
+- WebSocket client for real-time events that reconnects by itself
 - Klever wallet signing (Ed25519 + Keccak-256, Klever message format)
 - Envelope construction with automatic msg_id computation and signing
 - Finds nodes through the smart contract and verifies their ID; no fixed server
@@ -49,7 +49,7 @@ async fn main() -> Result<(), ogmara_sdk::SdkError> {
 
 `OgmaraClient::connect` takes the registered node that answers first. Set
 `node_url` to use a certain one. The client stays with its node; if it goes
-down, connect again.
+down, `client.switch_node()` returns a client for another one.
 
 A login is valid only at the node whose ID it contains, so that ID must not come
 from the node itself: it could name another one and log in there as you.
@@ -103,31 +103,86 @@ async fn post(client: &OgmaraClient, logo: Vec<u8>) -> Result<(), SdkError> {
 `post_news` signs and sends in one step, but calling it again after an error
 can post twice.
 
+## Device Keys
+
+A bot does not need the wallet's key. Link a device key once, then run the bot
+with that key alone:
+
+```rust
+// 32 random bytes that you keep, and the wallet's address (klv1...).
+let device = WalletSigner::from_device_key(&key, &wallet_address)?;
+// Once, with the wallet's key. `false`: only this node knows it, call it again.
+let everywhere = wallet_client.register_device(&device).await?;
+// From now on:
+let client = client.with_signer(device);
+```
+
+A device can do nearly everything in Ogmara that its wallet can, also delete its
+account data, but cannot link other devices or sign Klever transactions. `revoke_device` ends this. Messages
+appear under the wallet's address, which `client.address()` returns.
+
 ## WebSocket Subscriptions
 
 ```rust
-// `client` as above, with a signer.
-async fn subscribe(client: &ogmara_sdk::OgmaraClient) -> Result<(), ogmara_sdk::SdkError> {
-    let mut sub = client.subscribe(vec!["1".into(), "2".into()]).await?; // channel IDs
+use ogmara_sdk::WsEvent;
+use std::time::Duration;
 
-    while let Some(event) = sub.recv().await {
-        println!("{:?}", event);
+// `client` as above, with a signer.
+async fn follow(mut client: ogmara_sdk::OgmaraClient) -> Result<(), ogmara_sdk::SdkError> {
+    let channels = vec!["1".to_string(), "2".to_string()]; // channel IDs
+    let mut sub = client.subscribe(channels.clone()).await?;
+    let mut lost = false;
+    loop {
+        let limit = Duration::from_secs(if lost { 60 } else { 86_400 });
+        match tokio::time::timeout(limit, sub.recv()).await {
+            Ok(Some(WsEvent::Message { envelope })) => println!("{envelope:?}"),
+            Ok(Some(WsEvent::Disconnected { .. })) => lost = true,
+            // Events in between are lost: fetch what you need here.
+            Ok(Some(WsEvent::Reconnected)) => lost = false,
+            Ok(Some(_)) => {}
+            Err(_) if !lost => {} // a quiet day
+            // The SDK keeps trying the same node. After a minute without it, or if
+            // the subscription is over, take another node.
+            ended => {
+                let other = async {
+                    let client = client.switch_node().await?;
+                    let sub = client.subscribe(channels.clone()).await?;
+                    Ok::<_, ogmara_sdk::SdkError>((client, sub))
+                };
+                match other.await {
+                    // Also fetch what was missed here. With a device key, check
+                    // `list_devices` before sending, see `switch_node`.
+                    Ok(new) => ((client, sub), lost) = (new, false),
+                    // Perhaps the internet is down: `sub` still keeps trying.
+                    Err(e) => {
+                        eprintln!("no other node: {e}");
+                        if ended.is_ok() {
+                            tokio::time::sleep(Duration::from_secs(30)).await;
+                        }
+                    }
+                }
+            }
+        }
     }
-    Ok(())
 }
 ```
 
 ## Not Included
 
-Direct messages can be sent but not built or read, and private channels cannot be
-used, because their encryption is missing. Also missing: automatic reconnect,
-creating and moderating channels, comments, deleting messages, notifications.
+Encryption: direct messages can be sent but not built or read, and private and
+other encrypted channels cannot be used (`Channel::encryption_enabled`; channels
+made in the apps are encrypted by default). Also missing: Klever transactions,
+such as registering a wallet or creating a channel in the smart contract, and
+checking the node's state proofs.
 
 ## Modules
 
 | Module | What |
 |--------|------|
-| `client` | HTTP client with all REST endpoints |
+| `client` | HTTP client for one node |
+| `posts` | Comments, edits, deletions, reactions, news queries |
+| `channels` | Channels and moderation |
+| `account` | Notifications, unread counts, devices, settings, export, reports |
 | `discovery` | Registered nodes from the smart contract, node IDs |
 | `media` | Encrypting and decrypting files |
 | `auth` | Klever wallet signing and envelope construction |
