@@ -44,6 +44,12 @@ pub enum SdkError {
     #[error("invalid input: {0}")]
     InvalidInput(String),
 
+    /// The file is a photo or video whose private metadata (place, time, device)
+    /// cannot be removed, e.g. TIFF, camera raw or a damaged file. Nothing was
+    /// sent. See [`crate::strip_media_metadata`].
+    #[error("private metadata could not be removed from this file: {0}")]
+    MediaMetadata(String),
+
     /// Node unreachable.
     #[error("node unreachable: {0}")]
     NodeUnreachable(String),

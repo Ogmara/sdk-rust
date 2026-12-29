@@ -962,7 +962,14 @@ impl OgmaraClient {
     /// POST /api/v1/media/upload — store a public file on IPFS via the node.
     ///
     /// The file is NOT encrypted. Type, size and name are checked locally first
-    /// (see [`crate::news::validate_upload`]). Uploading the same bytes to the
+    /// (see [`crate::news::validate_upload`]).
+    ///
+    /// Private metadata (place, time, device) is removed from photos and videos
+    /// before they are sent, see [`crate::strip_media_metadata`]. Sign the size in
+    /// [`UploadResult::size`] into a post, not the size of your file. A photo or video
+    /// that cannot be cleaned is not sent: [`SdkError::MediaMetadata`].
+    ///
+    /// Uploading the same bytes to the
     /// same node again yields the same CID, so a retry is harmless. The SDK does
     /// not verify that the CID belongs to the file: use a node you trust.
     ///
@@ -975,14 +982,27 @@ impl OgmaraClient {
         mime_type: &str,
     ) -> Result<UploadResult, SdkError> {
         validate_upload(data.len(), filename, mime_type).map_err(SdkError::InvalidInput)?;
-        self.upload(data, filename, mime_type, false).await
+        // First, so that a missing signer is not reported as a problem of the file.
+        self.check_upload(mime_type)?;
+        // Not on the async threads: a large file takes a moment.
+        let cleaned = tokio::task::spawn_blocking(move || {
+            let changed = match crate::strip_media_metadata(&data)? {
+                std::borrow::Cow::Owned(cleaned) => Some(cleaned),
+                std::borrow::Cow::Borrowed(_) => None,
+            };
+            Ok::<_, SdkError>(changed.unwrap_or(data))
+        });
+        let cleaned = cleaned.await.map_err(|_| SdkError::MediaMetadata("cleaning stopped".into()))??;
+        self.upload(cleaned, filename, mime_type, false).await
     }
 
     /// POST /api/v1/media/upload — store a file that is already encrypted, with
     /// [`crate::media::encrypt_file`].
     ///
     /// The node stores the bytes as they are and cannot tell whether they really
-    /// are encrypted. Name and type of the original are not sent. Otherwise like
+    /// are encrypted. Name and type of the original are not sent. Private metadata
+    /// must be gone before the encryption, nobody can remove it afterwards: call
+    /// [`crate::strip_media_metadata`] first. Otherwise like
     /// [`Self::upload_media`].
     pub async fn upload_encrypted_media(&self, ciphertext: Vec<u8>) -> Result<UploadResult, SdkError> {
         if ciphertext.is_empty() || ciphertext.len() > crate::news::MAX_UPLOAD_BYTES {
@@ -1015,6 +1035,14 @@ impl OgmaraClient {
         read_bounded_body(resp, MAX_RESPONSE_BODY).await
     }
 
+    /// What can be checked without the file: there is a signer, and the type is one.
+    fn check_upload(&self, mime_type: &str) -> Result<HeaderValue, SdkError> {
+        self.signer.as_ref().ok_or(SdkError::AuthRequired)?;
+        let invalid = || SdkError::InvalidInput("invalid MIME type".into());
+        reqwest::multipart::Part::bytes(Vec::new()).mime_str(mime_type).map_err(|_| invalid())?;
+        HeaderValue::from_str(mime_type).map_err(|_| invalid())
+    }
+
     async fn upload(
         &self,
         data: Vec<u8>,
@@ -1022,13 +1050,7 @@ impl OgmaraClient {
         mime_type: &str,
         encrypted: bool,
     ) -> Result<UploadResult, SdkError> {
-        self.signer.as_ref().ok_or(SdkError::AuthRequired)?;
-        // Checked here because the request closure below cannot fail.
-        let invalid = |_| SdkError::InvalidInput("invalid MIME type".into());
-        reqwest::multipart::Part::bytes(Vec::new()).mime_str(mime_type).map_err(invalid)?;
-        let content_type = HeaderValue::from_str(mime_type)
-            .map_err(|_| SdkError::InvalidInput("invalid MIME type".into()))?;
-
+        let content_type = self.check_upload(mime_type)?;
         let size = data.len() as u64;
         let timeout = self.config.timeout.max(MEDIA_TIMEOUT);
         let result: UploadResult = self

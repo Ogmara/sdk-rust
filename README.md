@@ -100,6 +100,11 @@ async fn post(client: &OgmaraClient, logo: Vec<u8>) -> Result<(), SdkError> {
 }
 ```
 
+`upload_media` removes place, time and camera data from photos and videos first,
+so use the size it returns. A file it cannot clean (TIFF, camera raw, damaged photos
+and videos) is not sent: `SdkError::MediaMetadata`. M4A audio loses its title and cover. WebM, AVI, MP3, PDF and SVG are sent as they
+are. For encrypted files, call `strip_media_metadata` before `encrypt_file`.
+
 `post_news` signs and sends in one step, but calling it again after an error
 can post twice.
 
@@ -185,6 +190,7 @@ checking the node's state proofs.
 | `account` | Notifications, unread counts, devices, settings, export, reports |
 | `discovery` | Registered nodes from the smart contract, node IDs |
 | `media` | Encrypting and decrypting files |
+| `media_metadata` | Removing private metadata from photos and videos |
 | `auth` | Klever wallet signing and envelope construction |
 | `ws` | WebSocket real-time subscription client |
 | `news` | News and upload limits, local validation, tag normalization, `SignedEnvelope` |

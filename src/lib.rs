@@ -82,6 +82,7 @@ pub mod discovery;
 pub mod encryption;
 pub mod error;
 pub mod media;
+pub mod media_metadata;
 pub mod news;
 pub mod posts;
 pub mod pow;
@@ -115,6 +116,7 @@ pub use xwing::{
 };
 pub use discovery::{Registry, RegisteredNode};
 pub use error::SdkError;
+pub use media_metadata::strip_media_metadata;
 pub use news::{
     normalize_tag, validate_news_post, validate_upload, SignedEnvelope, ALLOWED_MIME_PREFIXES,
     MAX_ATTACHMENTS, MAX_NEWS_CONTENT, MAX_NEWS_TAGS, MAX_NEWS_TITLE, MAX_TAG_LENGTH,

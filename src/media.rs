@@ -67,7 +67,9 @@ fn random_nonce() -> [u8; AEAD_NONCE_LEN] {
     n
 }
 
-/// Encrypt file bytes with a fresh per-file key (spec 04 §9.1). Upload the returned
+/// Encrypt file bytes with a fresh per-file key (spec 04 §9.1). Pass photos and
+/// videos through [`crate::strip_media_metadata`] first: this function encrypts
+/// what it gets, with place, time and camera data. Upload the returned
 /// `cipher`; the `key`/`nonce` go into the [`MediaDescriptor`] inside the sealed
 /// message content.
 pub fn encrypt_file(plaintext: &[u8]) -> Result<EncryptedFile, SdkError> {
@@ -79,7 +81,8 @@ pub fn encrypt_file(plaintext: &[u8]) -> Result<EncryptedFile, SdkError> {
 
 /// Encrypt a thumbnail under an existing file key (distinct nonce — never reuse a
 /// `(key, nonce)` pair). Returns the ciphertext to upload and the nonce to record
-/// in [`MediaDescriptor::tnonce`].
+/// in [`MediaDescriptor::tnonce`]. Clean the thumbnail first, like a file for
+/// [`encrypt_file`].
 pub fn encrypt_thumbnail(
     plaintext: &[u8],
     file_key: &[u8; KEY_LEN],

@@ -1,6 +1,6 @@
 [package]
 name = "ogmara-sdk"
-version = "0.21.0"
+version = "0.22.0"
 edition = "2021"
 authors = ["Ogmara Contributors"]
 license = "MIT"
@@ -55,6 +55,10 @@ bech32 = "0.11"
 bs58 = "0.5"
 rand = "0.8"
 base64 = "0.22"
+
+# Finds coordinates and recording times in subtitles (`media_metadata`). Runs in
+# linear time on any text. Only byte patterns are used, so no Unicode tables.
+regex = { version = "1.13", default-features = false, features = ["std", "perf"] }
 
 # Error handling
 thiserror = "2.0"

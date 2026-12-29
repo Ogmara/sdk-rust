@@ -503,6 +503,43 @@ async fn rejects_bad_input_without_contacting_the_node() {
     }
 }
 
+/// A tiny GIF; `note` goes into a comment.
+fn gif(note: &[u8]) -> Vec<u8> {
+    let image = b"\x2c\0\0\0\0\x01\0\x01\0\0\x02\x02\x44\x01\0\x3b";
+    let comment = [b"\x21\xfe", &[note.len() as u8][..], note, b"\0"].concat();
+    let comment = if note.is_empty() { Vec::new() } else { comment };
+    [b"GIF89a\x01\0\x01\0\0\0\0", &comment[..], image].concat()
+}
+
+fn contains(body: &[u8], what: &[u8]) -> bool {
+    body.windows(what.len()).any(|w| w == what)
+}
+
+#[tokio::test]
+async fn uploads_lose_their_private_metadata_unless_they_are_encrypted() {
+    let clean = gif(b"");
+    let dirty = gif(b"taken at home");
+    let answer: &str = Box::leak(format!(r#"{{"cid":"bafytest","size":{}}}"#, clean.len()).into_boxed_str());
+    let (url, seen) = node("testnet", vec![(200, answer)]).await;
+    let result = client(url).upload_media(dirty.clone(), "a.gif", "image/gif").await.unwrap();
+    assert_eq!(result.size, clean.len() as u64);
+    let body = seen.lock().unwrap()[0].body.clone();
+    assert!(contains(&body, &clean) && !contains(&body, b"taken at home"));
+
+    let answer: &str = Box::leak(format!(r#"{{"cid":"bafytest","size":{}}}"#, dirty.len()).into_boxed_str());
+    let (url, seen) = node("testnet", vec![(200, answer)]).await;
+    client(url).upload_encrypted_media(dirty.clone()).await.unwrap();
+    assert!(contains(&seen.lock().unwrap()[0].body, &dirty));
+}
+
+#[tokio::test]
+async fn a_photo_that_cannot_be_cleaned_is_not_sent() {
+    let (url, seen) = node("testnet", vec![]).await;
+    let result = client(url).upload_media(b"II*\0camera".to_vec(), "a.tif", "image/tiff").await;
+    assert!(matches!(result, Err(SdkError::MediaMetadata(_))), "{result:?}");
+    assert!(seen.lock().unwrap().is_empty());
+}
+
 #[tokio::test]
 async fn uploads_the_file_as_one_multipart_field() {
     let (url, seen) = node("testnet", vec![

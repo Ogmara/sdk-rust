@@ -5,6 +5,32 @@ All notable changes to the Ogmara Rust SDK will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.22.0] - 2026-12-29
+
+Photos and videos lose their private metadata before the upload.
+
+### Security
+
+- **`upload_media` removes place, time, camera model, serial number and editing
+  history** from JPEG, PNG, WebP, GIF, JPEG XL, HEIC, AVIF, MP4 and MOV files. Nodes
+  store files as they get them, so everybody could read this data. Nothing is
+  recompressed; M4A files lose title and cover. Orientation, colours, animation, 360-degree view, HDR, subtitles
+  and chapters stay. Files uploaded earlier are not changed.
+- **Not cleaned:** WebM, AVI, MP3, PDF, SVG and all other types are sent as they are.
+
+### Added
+
+- `strip_media_metadata` does the same for a file you encrypt yourself. **Call it
+  before `encrypt_file` and `encrypt_thumbnail`:** they encrypt what they get.
+- `SdkError::MediaMetadata`: the file cannot be cleaned (TIFF, camera raw,
+  JPEG 2000, PSD, damaged files) and was not sent.
+
+### Changed
+
+- The stored file can be smaller than yours. Use `size` from the answer for
+  `Attachment::size_bytes`.
+- New dependency: `regex`, which finds coordinates in subtitles.
+
 ## [0.21.0] - 2026-12-29
 
 Everything the node offers except encryption: channels, moderation, comments,
