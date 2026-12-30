@@ -24,7 +24,7 @@ pub const MEDIA_AAD: &[u8] = b"ogmara-media-v1";
 /// A decrypted attachment, carried INSIDE the message ciphertext (spec 04 §9.2).
 /// The real MIME type and filename are hidden from the node; the on-wire
 /// `Attachment` keeps only `{ cid, size_bytes }` + a generic MIME (§9.3).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct MediaDescriptor {
     /// CID of the ENCRYPTED blob on IPFS.
     pub cid: String,
@@ -42,6 +42,19 @@ pub struct MediaDescriptor {
     pub tcid: Option<String>,
     /// 24-byte nonce for the thumbnail (reuses [`MediaDescriptor::key`]).
     pub tnonce: Option<[u8; AEAD_NONCE_LEN]>,
+}
+
+/// Without the key, so that it does not end up in a log.
+impl std::fmt::Debug for MediaDescriptor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MediaDescriptor")
+            .field("cid", &self.cid)
+            .field("size", &self.size)
+            .field("mime", &self.mime)
+            .field("name", &self.name)
+            .field("tcid", &self.tcid)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Output of [`encrypt_file`]: upload `cipher`, keep `key`/`nonce` for the descriptor.

@@ -1,6 +1,8 @@
 //! Creating, joining, changing and moderating channels.
 //!
-//! Private channels are not supported yet, because their messages are encrypted.
+//! Messages of private and other encrypted channels: see
+//! [`crate::EncryptedChannels`]. Invitations: see [`crate::Invite`].
+//!
 //! Everything but joining, leaving and reading needs a wallet registered
 //! on-chain.
 
@@ -10,7 +12,9 @@ use serde::{Deserialize, Serialize};
 use crate::auth::address_to_public_key;
 use crate::client::{encode_path, OgmaraClient};
 use crate::error::SdkError;
+use crate::member_proof::private_channel_id;
 use crate::news::MAX_TAG_LENGTH;
+use crate::posts::now_ms;
 use crate::types::*;
 
 /// Max characters of a slug.
@@ -27,7 +31,7 @@ pub const MAX_CHANNEL_TAGS: usize = 5;
 pub const MAX_REASON: usize = 256;
 
 /// The contract counts up from 1; IDs from here on are private channels.
-const PRIVATE_CHANNEL_ID_FLOOR: u64 = 1 << 32;
+pub(crate) const PRIVATE_CHANNEL_ID_FLOOR: u64 = 1 << 32;
 
 /// A channel that exists in the smart contract and is announced to the nodes.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -40,6 +44,9 @@ pub struct ChannelCreate {
     pub channel_type: u8,
     pub display_name: Option<String>,
     pub description: Option<String>,
+    /// Messages are encrypted, see [`crate::EncryptedChannels`]. Cannot be changed
+    /// later. The apps switch it on unless the user says otherwise.
+    pub encrypted: bool,
 }
 
 /// Changes to a channel. `None` leaves a field as it is.
@@ -149,21 +156,24 @@ fn check_texts(name: &Option<String>, description: &Option<String>) -> Result<()
 pub fn validate_channel_create(channel: &ChannelCreate) -> Result<(), String> {
     check(
         matches!(channel.channel_type, CHANNEL_TYPE_PUBLIC | CHANNEL_TYPE_READ_PUBLIC),
-        "only public and read-public channels are supported",
+        "for private channels use create_private_channel",
     )?;
     check(
         (1..PRIVATE_CHANNEL_ID_FLOOR).contains(&channel.channel_id),
         "channel_id must be the one from the smart contract",
     )?;
-    let slug = &channel.slug;
+    check_slug(&channel.slug)?;
+    check_texts(&channel.display_name, &channel.description)
+}
+
+fn check_slug(slug: &str) -> Result<(), String> {
     check((1..=MAX_SLUG).contains(&slug.len()), "slug must have 1 to 64 characters")?;
     check(
         slug.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
             && !slug.starts_with('-')
             && !slug.ends_with('-'),
         "slug may only have a-z, 0-9 and '-', and no '-' at the ends",
-    )?;
-    check_texts(&channel.display_name, &channel.description)
+    )
 }
 
 /// Validate a channel update against the node's rules before signing.
@@ -209,8 +219,7 @@ impl OgmaraClient {
     /// nodes get them some time later.
     ///
     /// First create it in the smart contract with the same wallet, which gives the
-    /// `channel_id`. This SDK does not send that transaction. The channel is not
-    /// encrypted.
+    /// `channel_id`. This SDK does not send that transaction.
     pub async fn create_channel(&self, channel: &ChannelCreate) -> Result<serde_json::Value, SdkError> {
         validate_channel_create(channel).map_err(SdkError::InvalidInput)?;
         self.submit(Method::POST, "/api/v1/channels", MessageType::CHANNEL_CREATE, &CreatePayload {
@@ -221,11 +230,56 @@ impl OgmaraClient {
             description: channel.description.as_deref(),
             content_rating: 0,
             moderation: Moderation { admins: [] },
-            encryption_enabled: Some(false),
+            encryption_enabled: Some(channel.encrypted),
             history_visibility: None,
             id_derivation_ts: None,
         })
         .await
+    }
+
+    /// POST /api/v1/channels — make a private channel and return its ID. Only wallets
+    /// with an invitation can join, see [`Self::invite_user`], and all messages are
+    /// encrypted, see [`crate::EncryptedChannels`].
+    ///
+    /// The channel is on this client's node only until members on other nodes join, so
+    /// keep using this node, or see [`Self::fetch_private_channel`].
+    ///
+    /// The `slug` need not be unique, and nodes see it like the name and the
+    /// description. Every call makes another channel, so after an error look at
+    /// [`Self::list_channels`] first.
+    pub async fn create_private_channel(
+        &self,
+        slug: &str,
+        display_name: Option<&str>,
+        description: Option<&str>,
+    ) -> Result<u64, SdkError> {
+        check_slug(slug)
+            .and_then(|()| check_texts(&display_name.map(Into::into), &description.map(Into::into)))
+            .map_err(SdkError::InvalidInput)?;
+        let creator = self.signer()?.wallet_address();
+        let mut derivation_ts = now_ms();
+        let channel_id = loop {
+            let id = private_channel_id(creator, slug, derivation_ts);
+            if id > PRIVATE_CHANNEL_ID_FLOOR {
+                break id;
+            }
+            derivation_ts += 1;
+        };
+        let _: serde_json::Value = self
+            .submit(Method::POST, "/api/v1/channels", MessageType::CHANNEL_CREATE, &CreatePayload {
+                channel_id,
+                slug,
+                channel_type: CHANNEL_TYPE_PRIVATE,
+                display_name,
+                description,
+                content_rating: 0,
+                moderation: Moderation { admins: [] },
+                encryption_enabled: Some(true),
+                history_visibility: None,
+                id_derivation_ts: Some(derivation_ts),
+            })
+            .await?;
+        Ok(channel_id)
     }
 
     /// Change a channel. For its creator and moderators with `can_edit_info`.
@@ -234,7 +288,7 @@ impl OgmaraClient {
         self.submit_message(MessageType::CHANNEL_UPDATE, update).await
     }
 
-    /// Join a public channel.
+    /// Join a public channel. For private ones see [`Self::join_with_invite`].
     pub async fn join_channel(&self, channel_id: u64) -> Result<serde_json::Value, SdkError> {
         check_channel(channel_id)?;
         self.submit_message(MessageType::CHANNEL_JOIN, &ChannelOnly { channel_id }).await

@@ -5,6 +5,43 @@ All notable changes to the Ogmara Rust SDK will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.23.0] - 2026-12-30
+
+End-to-end encryption: direct messages, private channels, invitations and the key
+vault. Works together with the apps and sdk-js.
+
+### Added
+
+- **`DeviceKeys`** and `publish_device_keys`: the encryption keys of your program.
+  Others need them to write to it. Also `get_enc_keys` and `revoke_enc_key`.
+- **`DirectMessages`**: send, read, edit and answer encrypted direct messages, with
+  encrypted files. Keys are made, delivered to all devices of both sides and
+  fetched by themselves. Also conversations, unread counts, marking as read,
+  deleting and reactions (`get_dm_conversations`, `get_dm_unread`, `mark_dm_read`,
+  `delete_dm`, `react_to_dm`).
+- **`EncryptedChannels`**: the same for private channels and for public ones with
+  encryption, which is the default in the apps. After somebody leaves or is
+  removed the channel gets a new key. That takes about two minutes, see
+  `ChannelKeyStatus`.
+- **`create_private_channel`**, **`invite_user`**, `get_invites`,
+  `join_with_invite`, `Invite::link` and `Invite::from_link`. The links are the same
+  as in the apps. A private channel is only on nodes that a member uses it on:
+  set `node_url`, or see `fetch_private_channel`.
+- **`KeyVault`**: the encrypted backup of the message keys that all apps of a wallet
+  share. Recovery codes can only be made and used in the apps.
+- `ChannelCreate::encrypted`: public channels with encryption.
+- `SdkError::RecipientHasNoKeys`, `RecipientNeedsUpdate` and `ChannelKeyNotReady`.
+
+### Changed
+
+- `ChannelCreate` and `SdkError` have grown: add `encrypted: false` or
+  `..Default::default()`, and a `_` arm where you match all errors.
+- Channel queries for private channels are signed, as nodes only answer members.
+
+### Security
+
+- `MediaDescriptor` no longer shows the file's key in `{:?}` output.
+
 ## [0.22.0] - 2026-12-29
 
 Photos and videos lose their private metadata before the upload.

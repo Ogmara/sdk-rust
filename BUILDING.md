@@ -2,7 +2,7 @@
 
 ## Prerequisites
 
-- **Rust** 1.70+ (via [rustup](https://rustup.rs/))
+- **Rust** 1.88+ (via [rustup](https://rustup.rs/))
 - System packages: `build-essential pkg-config libssl-dev`
 
 ## Build
@@ -19,27 +19,10 @@ cargo build
 cargo test
 ```
 
-All tests are unit tests (no network access required).
+The tests need no network, only local ports.
 
 ## Usage
 
-Add to your `Cargo.toml`:
-
-```toml
-[dependencies]
-ogmara-sdk = { git = "https://github.com/Ogmara/sdk-rust.git" }
-```
-
-```rust
-use ogmara_sdk::{OgmaraClient, Config};
-
-let client = OgmaraClient::new(Config {
-    node_url: "https://ogmara.org".into(),
-    ..Default::default()
-});
-
-let health = client.health().await?;
-let channels = client.list_channels(1, 20).await?;
-```
+See [README.md](README.md).
 
 See `src/lib.rs` doc comments for full API reference.

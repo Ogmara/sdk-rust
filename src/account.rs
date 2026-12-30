@@ -210,10 +210,6 @@ struct SettingsPayload<'a> {
     updated_at: u64,
 }
 
-fn slice_as_bytes<S: serde::Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
-    serializer.serialize_bytes(bytes)
-}
-
 impl OgmaraClient {
     /// GET /api/v1/notifications — newest first, at most 200.
     ///

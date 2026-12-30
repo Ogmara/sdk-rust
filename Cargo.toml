@@ -1,11 +1,16 @@
 [package]
 name = "ogmara-sdk"
-version = "0.22.0"
+version = "0.23.0"
 edition = "2021"
+rust-version = "1.88"
 authors = ["Ogmara Contributors"]
 license = "MIT"
 description = "Rust SDK for the Ogmara decentralized chat and news platform"
 repository = "https://github.com/Ogmara/sdk-rust"
+homepage = "https://ogmara.org"
+documentation = "https://docs.rs/ogmara-sdk"
+readme = "README.md"
+categories = ["api-bindings", "cryptography"]
 keywords = ["ogmara", "klever", "chat", "decentralized", "sdk"]
 
 [dependencies]
@@ -19,10 +24,8 @@ futures-util = "0.3"
 # Used in `ws.rs` to choose the crypto provider. Also transitive via reqwest/
 # tokio-tungstenite/rustls-platform-verifier, where it forces a version floor. RUSTSEC-2026-0285
 # (medium, TLS 1.3 handshake messages accepted across encryption level
-# boundaries) affects <0.23.45. This crate has no committed `Cargo.lock` (a
-# library, per convention — consumers resolve their own), so a local
-# `cargo update` doesn't protect anyone else's build; an explicit direct
-# dependency does, since it participates in every consumer's resolution.
+# boundaries) affects <0.23.45. Cargo ignores the `Cargo.lock` of a library, so
+# only a direct dependency with this floor protects those who use this crate.
 rustls = { version = "0.23.45", features = ["aws_lc_rs"] }
 
 # Async runtime
@@ -30,8 +33,8 @@ tokio = { version = "1.54.1", features = ["rt", "sync", "time", "macros"] }
 
 # Serialization
 serde = { version = "1.0", features = ["derive"] }
-# >= 1.0.157: RUSTSEC-2026-0650 / RUSTSEC-2026-0649 (this crate ships no
-# Cargo.lock, so the floor is what protects consumers).
+# >= 1.0.157: RUSTSEC-2026-0650 / RUSTSEC-2026-0649 (Cargo
+# ignores the Cargo.lock of a library, so the floor is what protects consumers).
 serde_json = "1.0.157"
 rmp-serde = "1.3"
 

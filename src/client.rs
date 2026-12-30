@@ -200,6 +200,10 @@ impl OgmaraClient {
     /// - `node_url` set: uses that node. Without an `expected_node_id` it must be
     ///   registered at exactly this address, `https` and without a port.
     ///
+    /// **For private channels set `node_url`** and always use the same node: each is
+    /// only on nodes that a member uses it on. Others answer 404, see
+    /// [`Self::fetch_private_channel`].
+    ///
     /// Takes at most a minute. Fails with `AllNodesDown` if no registered node is
     /// usable. See [`crate::discovery`] for nodes this cannot verify.
     pub async fn connect(config: ClientConfig) -> Result<Self, SdkError> {
@@ -410,7 +414,7 @@ impl OgmaraClient {
 
     /// GET /api/v1/channels/{channel_id}
     pub async fn get_channel(&self, channel_id: u64) -> Result<serde_json::Value, SdkError> {
-        self.get(&format!("/api/v1/channels/{}", channel_id)).await
+        self.get_in_channel(channel_id, "").await
     }
 
     /// GET /api/v1/channels/{channel_id}/messages
@@ -424,16 +428,13 @@ impl OgmaraClient {
         before: Option<&str>,
         after: Option<&str>,
     ) -> Result<MessagesResponse, SdkError> {
-        let mut path = format!(
-            "/api/v1/channels/{}/messages?limit={}",
-            channel_id, limit
-        );
+        let mut path = format!("/messages?limit={limit}");
         if let Some(after_id) = after {
             path.push_str(&format!("&after={}", encode_query(after_id)));
         } else if let Some(before_id) = before {
             path.push_str(&format!("&before={}", encode_query(before_id)));
         }
-        self.get(&path).await
+        self.get_in_channel(channel_id, &path).await
     }
 
     /// GET /api/v1/users/{address}
@@ -720,11 +721,7 @@ impl OgmaraClient {
         page: u32,
         limit: u32,
     ) -> Result<ChannelMembersResponse, SdkError> {
-        self.get(&format!(
-            "/api/v1/channels/{}/members?page={}&limit={}",
-            channel_id, page, limit
-        ))
-        .await
+        self.get_in_channel(channel_id, &format!("/members?page={page}&limit={limit}")).await
     }
 
     /// GET /api/v1/channels/:channel_id/pins
@@ -732,7 +729,7 @@ impl OgmaraClient {
         &self,
         channel_id: u64,
     ) -> Result<ChannelPinsResponse, SdkError> {
-        self.get(&format!("/api/v1/channels/{}/pins", channel_id))
+        self.get_in_channel(channel_id, "/pins")
             .await
     }
 
@@ -749,7 +746,7 @@ impl OgmaraClient {
         &self,
         channel_id: u64,
     ) -> Result<ChannelBotsResponse, SdkError> {
-        self.get(&format!("/api/v1/channels/{}/bots", channel_id))
+        self.get_in_channel(channel_id, "/bots")
             .await
     }
 
@@ -805,8 +802,8 @@ impl OgmaraClient {
     /// buttons. `mentions` is sent as given, not taken from `content`.
     ///
     /// Not for private and other encrypted channels
-    /// (`Channel::encryption_enabled`): this SDK cannot encrypt messages yet, and
-    /// the node refuses plain ones there.
+    /// (`Channel::encryption_enabled`), where the node refuses it: use
+    /// [`crate::EncryptedChannels`] there.
     pub async fn send_chat_message(&self, message: &ChatMessage) -> Result<serde_json::Value, SdkError> {
         let signer = self.signer.as_ref().ok_or(SdkError::AuthRequired)?;
         validate_buttons(&message.buttons).map_err(SdkError::InvalidInput)?;
@@ -1077,14 +1074,15 @@ impl OgmaraClient {
         Ok(result)
     }
 
-    /// POST /api/v1/dm/{address} — send an encrypted DM.
+    /// POST /api/v1/dm/{address} — send a DM that you encrypted yourself. Normally
+    /// use [`crate::DirectMessages`] instead.
     ///
     /// `encrypted_payload` is the complete MessagePack `DirectMessagePayload`
     /// with field names (protocol §3.4: `recipient`, `conversation_id`, `content`,
     /// `nonce`, `key_epoch`, `reply_to`, `attachments`), not just the ciphertext.
-    /// Byte fields are MessagePack `bin`; see [`encode_payload`] for the names. This
-    /// SDK signs and sends it, but has no helper to build it: the caller manages
-    /// the conversation key and seals `content` with XChaCha20-Poly1305 (§8.2).
+    /// Byte fields are MessagePack `bin`; see [`encode_payload`] for the names. The
+    /// caller manages the conversation key and seals `content` with
+    /// XChaCha20-Poly1305 (§8.2).
     pub async fn send_dm(
         &self,
         recipient: &str,
@@ -1452,6 +1450,16 @@ impl OgmaraClient {
         .await
     }
 
+    /// The configured network, which is the only one to encrypt and sign for.
+    pub(crate) fn network(&self) -> Result<&str, SdkError> {
+        self.config.expected_network.as_deref().ok_or_else(network_required)
+    }
+
+    /// POST an envelope that is already signed.
+    pub(crate) async fn post_envelope(&self, path: &str, envelope: &[u8]) -> Result<serde_json::Value, SdkError> {
+        self.post_authenticated(path, envelope).await
+    }
+
     pub(crate) fn signer(&self) -> Result<&WalletSigner, SdkError> {
         self.signer.as_ref().ok_or(SdkError::AuthRequired)
     }
@@ -1462,6 +1470,20 @@ impl OgmaraClient {
         path: &str,
     ) -> Result<T, SdkError> {
         self.send_authenticated(reqwest::Method::GET, path, |request| request).await
+    }
+
+    /// GET something about a channel. Private channels only answer their members.
+    pub(crate) async fn get_in_channel<T: serde::de::DeserializeOwned + 'static>(
+        &self,
+        channel_id: u64,
+        path: &str,
+    ) -> Result<T, SdkError> {
+        let path = format!("/api/v1/channels/{channel_id}{path}");
+        if channel_id >= crate::channels::PRIVATE_CHANNEL_ID_FLOOR && self.signer.is_some() {
+            self.get_authenticated(&path).await
+        } else {
+            self.get(&path).await
+        }
     }
 
     /// GET a plain text as the configured wallet.
@@ -1649,7 +1671,7 @@ impl OgmaraClient {
     }
 
     /// Build a MessagePack-serialized envelope for a typed payload.
-    async fn build_envelope<T: serde::Serialize>(
+    pub(crate) async fn build_envelope<T: serde::Serialize>(
         &self,
         signer: &WalletSigner,
         msg_type: u8,

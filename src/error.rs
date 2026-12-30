@@ -80,6 +80,22 @@ pub enum SdkError {
     #[error("node ID \"{node}\" does not match the expected \"{expected}\"")]
     NodeMismatch { node: String, expected: String },
 
+    /// The recipient has not published any encryption keys that this node knows.
+    /// Nothing was sent. They have to open an Ogmara app once; or try again a few
+    /// seconds later, as the node now asks other nodes.
+    #[error("the recipient has no encryption keys yet")]
+    RecipientHasNoKeys,
+
+    /// None of the recipient's devices can receive encrypted messages any more:
+    /// their apps are too old. Nothing was sent.
+    #[error("the recipient's app needs an update to receive encrypted messages")]
+    RecipientNeedsUpdate,
+
+    /// This device cannot write in the encrypted channel yet. Nothing was sent. See
+    /// [`crate::EncryptedChannels::wait_until_ready`].
+    #[error("cannot write in this encrypted channel yet: {0}")]
+    ChannelKeyNotReady(crate::ChannelKeyStatus),
+
     /// E2E crypto failure — AEAD authentication failure, invalid key material,
     /// or a rejected low-order DH share. Deliberately opaque: never leak which
     /// step failed to a caller (timing/oracle hygiene).

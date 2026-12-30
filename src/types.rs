@@ -50,8 +50,8 @@ pub struct Channel {
     /// field — `None` is treated identically to `Some(false)`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub threads_enabled: Option<bool>,
-    /// Messages must be encrypted, which this SDK cannot do yet: the node refuses
-    /// a text sent with it. Channels made in the apps are encrypted by default.
+    /// Messages must be encrypted, see [`crate::EncryptedChannels`]: the node refuses
+    /// a plain text. Channels made in the apps are encrypted by default.
     #[serde(default)]
     pub encryption_enabled: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -169,6 +169,27 @@ pub fn encode_payload<T: Serialize>(payload: &T) -> Result<Vec<u8>, crate::SdkEr
     rmp_serde::to_vec_named(payload).map_err(|e| crate::SdkError::MsgPack(e.to_string()))
 }
 
+/// [`encode_payload`] for secrets: the buffer never grows, as that would leave copies
+/// behind in memory.
+pub(crate) fn encode_secret<T: Serialize>(payload: &T) -> Result<zeroize::Zeroizing<Vec<u8>>, crate::SdkError> {
+    struct Count(usize);
+    impl std::io::Write for Count {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 += bytes.len();
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let failed = |e: rmp_serde::encode::Error| crate::SdkError::MsgPack(e.to_string());
+    let mut size = Count(0);
+    rmp_serde::encode::write_named(&mut size, payload).map_err(failed)?;
+    let mut out = zeroize::Zeroizing::new(Vec::with_capacity(size.0));
+    rmp_serde::encode::write_named(&mut *out, payload).map_err(failed)?;
+    Ok(out)
+}
+
 /// Serde would write an array of numbers, which the mobile app ignores.
 pub(crate) fn id_as_bytes<S: serde::Serializer>(id: &[u8; 32], serializer: S) -> Result<S::Ok, S::Error> {
     serializer.serialize_bytes(id)
@@ -177,6 +198,20 @@ pub(crate) fn id_as_bytes<S: serde::Serializer>(id: &[u8; 32], serializer: S) ->
 pub(crate) fn optional_id_as_bytes<S: serde::Serializer>(id: &Option<[u8; 32]>, serializer: S) -> Result<S::Ok, S::Error> {
     match id {
         Some(id) => serializer.serialize_bytes(id),
+        None => serializer.serialize_none(),
+    }
+}
+
+pub(crate) fn slice_as_bytes<S: serde::Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_bytes(bytes)
+}
+
+pub(crate) fn optional_slice_as_bytes<S: serde::Serializer>(
+    bytes: &Option<&[u8]>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    match bytes {
+        Some(bytes) => serializer.serialize_bytes(bytes),
         None => serializer.serialize_none(),
     }
 }
@@ -210,13 +245,13 @@ pub struct ChatMessage {
     pub mentions: Vec<String>,
     #[serde(default)]
     pub attachments: Vec<Attachment>,
-    /// Always `None`: this SDK cannot encrypt channel messages yet.
+    /// `None`: see [`crate::EncryptedChannels`] for encrypted channels.
     #[serde(default)]
     pub enc_content: Option<Vec<u8>>,
-    /// Always `None`: this SDK cannot encrypt channel messages yet.
+    /// `None`: see [`crate::EncryptedChannels`] for encrypted channels.
     #[serde(default)]
     pub enc_nonce: Option<[u8; 24]>,
-    /// Always `None`: this SDK cannot encrypt channel messages yet.
+    /// `None`: see [`crate::EncryptedChannels`] for encrypted channels.
     #[serde(default)]
     pub key_epoch: Option<u64>,
     /// <= `MAX_BUTTON_ROWS`. Validate with `validate_buttons` before signing.
@@ -255,13 +290,13 @@ pub struct ChatEdit {
     /// in place — there is no protocol-level expiry.
     #[serde(default)]
     pub buttons: Option<Vec<ButtonRow>>,
-    /// Always `None`: this SDK cannot encrypt channel messages yet.
+    /// `None`: see [`crate::EncryptedChannels`] for encrypted channels.
     #[serde(default)]
     pub enc_content: Option<Vec<u8>>,
-    /// Always `None`: this SDK cannot encrypt channel messages yet.
+    /// `None`: see [`crate::EncryptedChannels`] for encrypted channels.
     #[serde(default)]
     pub enc_nonce: Option<[u8; 24]>,
-    /// Always `None`: this SDK cannot encrypt channel messages yet.
+    /// `None`: see [`crate::EncryptedChannels`] for encrypted channels.
     #[serde(default)]
     pub key_epoch: Option<u64>,
 }

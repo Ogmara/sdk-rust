@@ -223,7 +223,7 @@ impl OgmaraClient {
         limit: u32,
     ) -> Result<MessagesResponse, SdkError> {
         let id = hex::encode(msg_id);
-        self.get(&format!("/api/v1/channels/{channel_id}/messages?limit={limit}&around={id}")).await
+        self.get_in_channel(channel_id, &format!("/messages?limit={limit}&around={id}")).await
     }
 
     /// Validate and sign a comment without sending it. Send it with

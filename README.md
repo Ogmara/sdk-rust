@@ -10,7 +10,17 @@ Client library for the [Ogmara](https://ogmara.org) decentralized chat and news 
 - Envelope construction with automatic msg_id computation and signing
 - Finds nodes through the smart contract and verifies their ID; no fixed server
 - Media on IPFS: upload, encrypted upload, download
+- End-to-end encryption with post-quantum key exchange: direct messages, private
+  and other encrypted channels, invitations, key backup
 - Full type definitions for messages, channels, users, news, DMs
+
+## Installation
+
+```toml
+[dependencies]
+ogmara-sdk = "0.23"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+```
 
 ## Quick Start
 
@@ -126,6 +136,70 @@ A device can do nearly everything in Ogmara that its wallet can, also delete its
 account data, but cannot link other devices or sign Klever transactions. `revoke_device` ends this. Messages
 appear under the wallet's address, which `client.address()` returns.
 
+## Encrypted Messages
+
+Others encrypt for each device of a wallet, so your program needs encryption keys
+of its own, separate from its signing key:
+
+```rust
+let keys = match load() { // your storage
+    Some(bytes) => DeviceKeys::from_bytes(&bytes)?,
+    None => {
+        let keys = DeviceKeys::generate(&signer);
+        save(&keys.to_bytes()); // SECRET. Store them before publishing.
+        keys
+    }
+};
+// At every start.
+match client.publish_device_keys(&keys).await? {
+    DeviceKeysStatus::Published | DeviceKeysStatus::AlreadyPublished => {}
+    // Only if `signer` is a device key: the wallet itself has to sign, once. Then call
+    // `publish_signed_device_keys`. Until then nobody can write to this device.
+    DeviceKeysStatus::NeedsWalletSignature(request) => println!("sign: {}", request.text()),
+}
+```
+
+**Direct messages**
+
+```rust
+let dms = DirectMessages::new(&client, keys.clone())?; // make one and keep it
+dms.send(&client, "klv1...", &"Hello!".into()).await?;
+for message in dms.messages(&client, "klv1...", None, 50).await? {
+    if let MessageBody::Content { content, .. } = &message.body {
+        println!("{}: {}", message.envelope.author, content.text);
+    }
+}
+```
+
+**Private and other encrypted channels**
+
+```rust
+let channels = EncryptedChannels::new(&client, keys)?; // make one and keep it
+let channel = client.create_private_channel("our-team", Some("Our team"), None).await?;
+let invite = client.invite_user(channel, "klv1...", None).await?;
+println!("{}", invite.link()); // they also get a notification
+
+// A new key takes about two minutes until everybody can use it.
+channels.wait_until_ready(&client, channel, Duration::from_secs(180)).await?;
+channels.send(&client, channel, &"Hello!".into()).await?;
+```
+
+The invited wallet calls `get_invites` or `Invite::from_link`, and then
+`join_with_invite`. When somebody joins (`WsEvent::ChannelMembersChanged`), call
+`share_key`: a new member can only read once a member who has the key passes it on.
+
+A private channel is only on nodes that a member uses it on. **Set `node_url` and
+stay with that node**; others answer 404.
+
+**Keeping the keys.** Without them old messages may stay unreadable. Store
+`export()` of both objects (secret) and use `restore` at the next start. For
+other devices of the wallet there is the key vault, an encrypted backup on the nodes
+that the apps use too: `KeyVault::unlock(&wallet_signer)?.restore(…)` and `.back_up(…)`.
+**Ask the user before `create`:** it can replace a vault that this node does not know yet.
+
+What it does not hide: the node sees who writes to whom, when and how much. In a
+public encrypted channel anyone can join and gets the key.
+
 ## WebSocket Subscriptions
 
 ```rust
@@ -174,11 +248,9 @@ async fn follow(mut client: ogmara_sdk::OgmaraClient) -> Result<(), ogmara_sdk::
 
 ## Not Included
 
-Encryption: direct messages can be sent but not built or read, and private and
-other encrypted channels cannot be used (`Channel::encryption_enabled`; channels
-made in the apps are encrypted by default). Also missing: Klever transactions,
-such as registering a wallet or creating a channel in the smart contract, and
-checking the node's state proofs.
+Klever transactions, such as registering a wallet or creating a public channel in
+the smart contract, and checking the node's state proofs. The recovery code of the key
+vault can only be made and used in the apps.
 
 ## Modules
 
@@ -188,6 +260,11 @@ checking the node's state proofs.
 | `posts` | Comments, edits, deletions, reactions, news queries |
 | `channels` | Channels and moderation |
 | `account` | Notifications, unread counts, devices, settings, export, reports |
+| `device_keys` | Encryption keys of a device, publishing them |
+| `dm` | Encrypted direct messages |
+| `EncryptedChannels` | Messages and keys of private and other encrypted channels |
+| `Invite` | Invitations to private channels |
+| `KeyVault` | The wallet's backup of its message keys |
 | `discovery` | Registered nodes from the smart contract, node IDs |
 | `media` | Encrypting and decrypting files |
 | `media_metadata` | Removing private metadata from photos and videos |

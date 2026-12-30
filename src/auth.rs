@@ -230,19 +230,7 @@ impl WalletSigner {
         timestamp: u64,
         payload: &[u8],
     ) -> Vec<u8> {
-        let network_bytes = network.as_bytes();
-        let mut signed_bytes = Vec::with_capacity(
-            11 + 1 + network_bytes.len() + 1 + 1 + 32 + 8 + payload.len(),
-        );
-        signed_bytes.extend_from_slice(b"ogmara-msg:");
-        signed_bytes.push(network_bytes.len() as u8);
-        signed_bytes.extend_from_slice(network_bytes);
-        signed_bytes.push(version);
-        signed_bytes.push(msg_type);
-        signed_bytes.extend_from_slice(msg_id);
-        signed_bytes.extend_from_slice(&timestamp.to_be_bytes());
-        signed_bytes.extend_from_slice(payload);
-
+        let signed_bytes = envelope_preimage(network, version, msg_type, msg_id, timestamp, payload);
         let hash = keccak256(&signed_bytes);
         let signature = self.signing_key.sign(&hash);
         signature.to_bytes().to_vec()
@@ -253,15 +241,40 @@ impl WalletSigner {
     /// Mirrors `crypto::compute_msg_id` in the node and `computeMsgId` in
     /// sdk-js — must never drift apart.
     pub fn compute_msg_id(&self, network: &str, payload: &[u8], timestamp: u64) -> [u8; 32] {
-        let network_bytes = network.as_bytes();
-        let mut data = Vec::with_capacity(1 + network_bytes.len() + 32 + payload.len() + 8);
-        data.push(network_bytes.len() as u8);
-        data.extend_from_slice(network_bytes);
-        data.extend_from_slice(self.signing_key.verifying_key().as_bytes());
-        data.extend_from_slice(payload);
-        data.extend_from_slice(&timestamp.to_be_bytes());
-        keccak256(&data)
+        compute_msg_id(network, self.signing_key.verifying_key().as_bytes(), payload, timestamp)
     }
+}
+
+/// The bytes an envelope's signature covers, see [`WalletSigner::sign_envelope`].
+pub(crate) fn envelope_preimage(
+    network: &str,
+    version: u8,
+    msg_type: u8,
+    msg_id: &[u8; 32],
+    timestamp: u64,
+    payload: &[u8],
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(11 + 1 + network.len() + 1 + 1 + 32 + 8 + payload.len());
+    out.extend_from_slice(b"ogmara-msg:");
+    out.push(network.len() as u8);
+    out.extend_from_slice(network.as_bytes());
+    out.push(version);
+    out.push(msg_type);
+    out.extend_from_slice(msg_id);
+    out.extend_from_slice(&timestamp.to_be_bytes());
+    out.extend_from_slice(payload);
+    out
+}
+
+/// See [`WalletSigner::compute_msg_id`].
+pub(crate) fn compute_msg_id(network: &str, author: &[u8; 32], payload: &[u8], timestamp: u64) -> [u8; 32] {
+    let mut data = Vec::with_capacity(1 + network.len() + 32 + payload.len() + 8);
+    data.push(network.len() as u8);
+    data.extend_from_slice(network.as_bytes());
+    data.extend_from_slice(author);
+    data.extend_from_slice(payload);
+    data.extend_from_slice(&timestamp.to_be_bytes());
+    keccak256(&data)
 }
 
 /// Sign using Klever message format: prefix + length + message → Keccak-256 → Ed25519.

@@ -198,13 +198,13 @@ async fn the_registry_is_read_from_the_contract() {
     // The key and address of a live testnet node.
     let (rpc, seen) = node("testnet", vec![
         (200, ok(r#"["wyY1ryh8gUX/HzziZPQajR7U9NcA+ajSLf1c/ba4llY=","AQA="]"#)),
-        (200, ok(r#"["L2RuczQvZGFya3cwcmxkLm1pbmUubnUvdGNwLzQxNzIwL3AycC8xMkQz"]"#)),
+        (200, ok(r#"["L2RuczQvbm9kZS5leGFtcGxlLm9yZy90Y3AvNDE3MjAvcDJwLzEyRDM="]"#)),
     ])
     .await;
     let nodes = Registry { rpc, contract: "klv1c".into() }.nodes().await.unwrap();
     assert_eq!(nodes.len(), 1);
     assert_eq!(nodes[0].node_id, "4CkwNrEMF6KQukhGuiaA9zUCHivs");
-    assert_eq!(nodes[0].endpoint.as_deref(), Some("https://darkw0rld.mine.nu"));
+    assert_eq!(nodes[0].endpoint.as_deref(), Some("https://node.example.org"));
     assert_eq!((nodes[0].peer_id.as_deref(), nodes[0].last_anchor_at), (Some("12D3"), 256));
     let seen = seen.lock().unwrap();
     let body: serde_json::Value = serde_json::from_slice(&seen[0].body).unwrap();
@@ -258,8 +258,8 @@ async fn a_failing_contract_server_is_not_reported_as_unregistered() {
 #[tokio::test]
 async fn another_port_or_scheme_does_not_inherit_a_registered_id() {
     let list = r#"{"data":{"data":{"returnData":["wyY1ryh8gUX/HzziZPQajR7U9NcA+ajSLf1c/ba4llY=","AQA="],"returnCode":"Ok"}},"error":""}"#;
-    let addresses = r#"{"data":{"data":{"returnData":["L2RuczQvZGFya3cwcmxkLm1pbmUubnUvdGNwLzQxNzIwL3AycC8xMkQz"],"returnCode":"Ok"}},"error":""}"#;
-    for node_url in ["http://darkw0rld.mine.nu", "https://darkw0rld.mine.nu:8080"] {
+    let addresses = r#"{"data":{"data":{"returnData":["L2RuczQvbm9kZS5leGFtcGxlLm9yZy90Y3AvNDE3MjAvcDJwLzEyRDM="],"returnCode":"Ok"}},"error":""}"#;
+    for node_url in ["http://node.example.org", "https://node.example.org:8080"] {
         let (rpc, _) = node("testnet", vec![(200, list), (200, addresses)]).await;
         let registry = Registry { rpc, contract: "klv1c".into() };
         let config = ClientConfig { expected_node_id: None, ..config(node_url.into()) };

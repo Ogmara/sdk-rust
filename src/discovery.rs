@@ -336,11 +336,11 @@ mod tests {
             .decode("wyY1ryh8gUX/HzziZPQajR7U9NcA+ajSLf1c/ba4llY=")
             .unwrap();
         let addresses = [
-            b"/dns4/darkw0rld.mine.nu/tcp/41720/p2p/12D3KooWNx9TnsmVQux3fMm6sUUe5tFdeXjECUSyDqYtYfsbt3Mo".to_vec(),
+            b"/dns4/node.example.org/tcp/41720/p2p/12D3KooWNx9TnsmVQux3fMm6sUUe5tFdeXjECUSyDqYtYfsbt3Mo".to_vec(),
         ];
         let node = registered_node(&key.try_into().unwrap(), 5, &addresses).unwrap();
         assert_eq!(node.node_id, "4CkwNrEMF6KQukhGuiaA9zUCHivs");
-        assert_eq!(node.endpoint.as_deref(), Some("https://darkw0rld.mine.nu"));
+        assert_eq!(node.endpoint.as_deref(), Some("https://node.example.org"));
         assert_eq!(node.peer_id.as_deref(), Some("12D3KooWNx9TnsmVQux3fMm6sUUe5tFdeXjECUSyDqYtYfsbt3Mo"));
         assert!(node.address.starts_with("klv1"));
     }

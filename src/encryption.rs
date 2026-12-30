@@ -245,26 +245,6 @@ struct EncEnvelopeWire<'a> {
     relay_path: Vec<String>,
 }
 
-/// Compute a message ID (protocol v2, audit 2026-08-16 C1):
-/// `Keccak-256(network_len(1) + network + author_pubkey + payload + timestamp)`.
-/// Mirrors `WalletSigner::compute_msg_id` (auth.rs) and sdk-js's
-/// `computeMsgIdForAuthor` — must never drift apart.
-fn compute_msg_id_for_author(
-    network: &str,
-    author_pubkey: &[u8; 32],
-    payload: &[u8],
-    ts: u64,
-) -> [u8; 32] {
-    let network_bytes = network.as_bytes();
-    let mut data = Vec::with_capacity(1 + network_bytes.len() + 32 + payload.len() + 8);
-    data.push(network_bytes.len() as u8);
-    data.extend_from_slice(network_bytes);
-    data.extend_from_slice(author_pubkey);
-    data.extend_from_slice(payload);
-    data.extend_from_slice(&ts.to_be_bytes());
-    Keccak256::digest(&data).into()
-}
-
 fn build_enc_envelope(
     msg_type: &str,
     wallet: &str,
@@ -275,7 +255,7 @@ fn build_enc_envelope(
 ) -> Result<Vec<u8>, SdkError> {
     // WALLET-authored: author = wallet, msg_id keyed to the wallet pubkey, signature
     // is the wallet's Klever-message signature over the canonical claim.
-    let msg_id = compute_msg_id_for_author(network, &address_to_pubkey(wallet)?, &payload, ts);
+    let msg_id = crate::auth::compute_msg_id(network, &address_to_pubkey(wallet)?, &payload, ts);
     let env = EncEnvelopeWire {
         version: crate::types::PROTOCOL_VERSION,
         msg_type,
@@ -418,7 +398,7 @@ mod tests {
             enc_pub: enc_pub.to_string(),
         })
         .unwrap();
-        let msg_id = compute_msg_id_for_author(
+        let msg_id = crate::auth::compute_msg_id(
             "testnet",
             &address_to_pubkey(wallet).unwrap(),
             &payload,

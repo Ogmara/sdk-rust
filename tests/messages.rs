@@ -80,6 +80,7 @@ async fn every_message_has_the_form_of_sdk_js() {
         channel_type: CHANNEL_TYPE_READ_PUBLIC,
         display_name: Some("N".into()),
         description: Some("D".into()),
+        encrypted: false,
     };
     let update = ChannelUpdate {
         channel_id: 7,

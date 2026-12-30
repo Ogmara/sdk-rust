@@ -56,6 +56,27 @@
 //! # }
 //! ```
 //!
+//! ## Encrypted Messages
+//!
+//! ```rust,no_run
+//! use ogmara_sdk::{DeviceKeys, DirectMessages, EncryptedChannels, OgmaraClient, WalletSigner};
+//!
+//! # async fn example(client: OgmaraClient, signer: WalletSigner) -> Result<(), ogmara_sdk::SdkError> {
+//! // Once per device. Store `keys.to_bytes()` before publishing.
+//! let keys = DeviceKeys::generate(&signer);
+//! let _status = client.publish_device_keys(&keys).await?; // see `DeviceKeysStatus`
+//!
+//! let dms = DirectMessages::new(&client, keys.clone())?;
+//! dms.send(&client, "klv1...", &"Hello!".into()).await?;
+//!
+//! let channels = EncryptedChannels::new(&client, keys)?;
+//! channels.send(&client, 1234, &"Hello!".into()).await?;
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! See [`dm`], [`EncryptedChannels`], [`Invite`] and [`KeyVault`].
+//!
 //! ## WebSocket Subscriptions
 //!
 //! ```rust,no_run
@@ -78,15 +99,24 @@ pub mod channels;
 pub mod client;
 pub mod commands;
 pub mod crypto;
+pub mod device_keys;
 pub mod discovery;
+pub mod dm;
+mod encrypted_channels;
 pub mod encryption;
 pub mod error;
+mod invites;
+mod key_delivery;
+mod key_vault;
 pub mod media;
+mod member_proof;
 pub mod media_metadata;
 pub mod news;
 pub mod posts;
 pub mod pow;
 pub mod pq;
+mod proof;
+mod sealed;
 pub mod types;
 pub mod ws;
 pub mod xwing;
@@ -108,6 +138,10 @@ pub use encryption::{
     generate_device_enc_keypair, generate_device_kem_key, kem_public_key_hex,
     normalize_wallet_sig, DeviceEncKeypair, DeviceKemKey, KEM_ALG_XWING, KEM_PUB_HEX_LEN,
 };
+pub use encrypted_channels::*;
+pub use invites::*;
+pub use key_vault::*;
+pub use sealed::{DecryptedMessage, MessageBody, MessageContent};
 pub use pq::{pq_activation_matches, pq_kem_activation_ms, pq_required_at};
 pub use xwing::{
     is_valid_xwing_public_key, xwing_decaps, xwing_encaps, xwing_keygen, xwing_random_seed,
@@ -115,6 +149,8 @@ pub use xwing::{
     XWING_SEED_LEN, XWING_SHARED_SECRET_LEN,
 };
 pub use discovery::{Registry, RegisteredNode};
+pub use device_keys::*;
+pub use dm::*;
 pub use error::SdkError;
 pub use media_metadata::strip_media_metadata;
 pub use news::{
