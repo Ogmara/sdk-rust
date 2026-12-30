@@ -1,0 +1,71 @@
+name: Release
+
+# Publishes ogmara-sdk to crates.io when a v* tag is pushed.
+#
+# Uses crates.io trusted publishing (OIDC): no token is stored anywhere. crates.io
+# gives this workflow one that is valid for 30 minutes.
+#
+# Set up once, on crates.io -> ogmara-sdk -> Settings -> Trusted Publishing:
+#   Owner: Ogmara   Repository: sdk-rust   Workflow: release.yml   Environment: release
+# The GitHub environment "release" should require an approval.
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Update Rust
+        run: rustup update stable && rustup default stable
+
+      # Published versions are final, so a wrong number cannot be corrected.
+      - name: Tag and Cargo.toml have the same version
+        run: |
+          version="$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')"
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::The tag is $GITHUB_REF_NAME, but Cargo.toml says $version"
+            exit 1
+          fi
+
+      - name: Test
+        run: cargo test
+
+      - name: Known vulnerabilities
+        run: |
+          cargo install cargo-audit --locked
+          cargo audit
+
+  publish:
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: release
+    permissions:
+      contents: read
+      id-token: write # to prove to crates.io who this is
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Update Rust
+        run: rustup update stable && rustup default stable
+
+      - id: auth
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+
+      - name: Publish
+        run: cargo publish
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
