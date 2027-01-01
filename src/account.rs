@@ -238,7 +238,8 @@ impl OgmaraClient {
         Ok(answer.notifications)
     }
 
-    /// GET /api/v1/channels/unread — for the node's first 100 channels.
+    /// GET /api/v1/channels/unread — for the channels this wallet is in or has read,
+    /// and the node's first 100 public ones.
     pub async fn get_unread_counts(&self) -> Result<UnreadCounts, SdkError> {
         self.get_authenticated("/api/v1/channels/unread").await
     }
